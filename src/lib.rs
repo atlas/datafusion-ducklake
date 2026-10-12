@@ -65,6 +65,7 @@ pub mod error;
 mod feed_charge;
 mod feed_filter;
 pub(crate) mod field_id_adapter;
+pub mod geometry;
 pub mod information_schema;
 mod inlined_feed;
 pub mod inlined_filter;

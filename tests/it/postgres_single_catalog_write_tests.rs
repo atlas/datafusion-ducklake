@@ -1907,6 +1907,7 @@ async fn column_stats_cross_batch_boundary() {
         .iter()
         .enumerate()
         .map(|(i, &column_id)| ColumnStat {
+            extra_stats: None,
             column_id,
             min_value: match i % 3 {
                 0 => None,
@@ -1956,6 +1957,7 @@ async fn column_stats_cross_batch_boundary() {
         expected.min_value = expected.min_value.filter(|text| !text.contains('\0'));
         assert_eq!(
             ColumnStat {
+                extra_stats: None,
                 column_id: row.get("column_id"),
                 min_value: row.get("min_value"),
                 max_value: row.get("max_value"),

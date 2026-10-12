@@ -28,7 +28,7 @@ datafusion-datasource = { version = "56", default-features = false }
 # which `datafusion` does not re-export. Keep the version in lockstep with `datafusion`.
 datafusion-datasource-parquet = { version = "56", default-features = false }
 arrow = "60.1"
-parquet = { version = "60.1", features = ["async"] }
+parquet = { version = "60.1", features = ["async", "geospatial"] }
 object_store = { version = "0.14.2", default-features = false }
 url = "2.5"
 percent-encoding = "2"
@@ -38,6 +38,9 @@ futures = "0.3"
 bytes = "1"
 tracing = "0.1"
 thiserror = "2.0"
+# Geometry column `extra_stats` JSON; both already come in with parquet's `geospatial`.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Encryption support (optional)
 base64 = { version = "0.22", optional = true }

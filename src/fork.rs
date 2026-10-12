@@ -982,6 +982,8 @@ fn column_stats(
             value_count: statistic.value_count,
             contains_nan: statistic.contains_nan,
             column_size_bytes: statistic.column_size_bytes,
+            // The catalog does not list them, so the copy's geometry box is unknown.
+            extra_stats: None,
         });
     }
     let mut stats: Vec<ColumnStat> = by_column.into_values().collect();

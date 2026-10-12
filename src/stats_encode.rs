@@ -456,6 +456,8 @@ pub struct FileColumnStat {
     pub contains_nan: Option<bool>,
     /// The number of non-NULL values, as official records it.
     pub value_count: Option<i64>,
+    /// A `geometry` column's bounding box and shapes, as DuckDB records them.
+    pub extra_stats: Option<String>,
 }
 
 impl FileColumnStat {
@@ -475,9 +477,10 @@ pub struct GlobalColumnStat {
     pub max_value: Option<String>,
     pub contains_null: Option<bool>,
     pub contains_nan: Option<bool>,
-    /// Whether the stored row holds `extra_stats` (a `GEOMETRY` or `VARIANT`
-    /// column's), which this crate keeps and does not compute.
-    pub has_extra_stats: bool,
+    /// The row's `extra_stats`: a `GEOMETRY` column's bounding box and shapes,
+    /// which this crate computes, or another type's (a `VARIANT`'s), which it
+    /// keeps as it is.
+    pub extra_stats: Option<String>,
 }
 
 /// Aggregate per-file column stats into the table-wide roll-up.
@@ -516,6 +519,7 @@ pub fn aggregate_global_column_stats(
         has_null: bool,
         has_nan: bool,
         kind: StatKind,
+        geometry: Vec<Option<crate::geometry::GeometryStats>>,
     }
 
     let mut aggs: HashMap<i64, Agg> = HashMap::new();
@@ -530,7 +534,13 @@ pub fn aggregate_global_column_stats(
             has_null: false,
             has_nan: false,
             kind: kind(f.column_id),
+            geometry: Vec::new(),
         });
+        agg.geometry.push(
+            f.extra_stats
+                .as_deref()
+                .and_then(crate::geometry::GeometryStats::parse),
+        );
         if f.all_null() {
             agg.min_present += 1;
             agg.max_present += 1;
@@ -582,7 +592,13 @@ pub fn aggregate_global_column_stats(
             // upper bound (NaN would sort above it), so it must never be
             // claimed while any file's NaN state is unknown.
             contains_nan: (a.nan_present == live_file_count).then_some(a.has_nan),
-            has_extra_stats: false,
+            // A box covers the table only if every live file gave one.
+            extra_stats: (a.geometry.len() as i64 == live_file_count)
+                .then(|| {
+                    crate::geometry::GeometryStats::merge_all(a.geometry.iter().map(Option::as_ref))
+                })
+                .flatten()
+                .map(|stats| stats.encode()),
         })
         .collect();
     out.sort_by_key(|g| g.column_id);
@@ -611,6 +627,12 @@ pub struct ColumnStats {
     /// (official's `bounds_unknown`): new values set the bounds only once the
     /// live values are known to be NULL.
     pub bounds_unknown: bool,
+    /// A `geometry` column's bounding box and shapes (`extra_stats`), known only
+    /// while every value merged in had them.
+    pub geometry: Option<crate::geometry::GeometryStats>,
+    /// A stored `extra_stats` that is not a geometry's (a `VARIANT`'s), kept
+    /// as it is.
+    pub kept_extra_stats: Option<String>,
 }
 
 impl ColumnStats {
@@ -621,7 +643,12 @@ impl ColumnStats {
     /// unknown).
     pub fn from_global(stat: &GlobalColumnStat, has_rows: bool) -> Self {
         let any_valid =
-            stat.min_value.is_some() || stat.max_value.is_some() || stat.has_extra_stats;
+            stat.min_value.is_some() || stat.max_value.is_some() || stat.extra_stats.is_some();
+        let geometry = stat
+            .extra_stats
+            .as_deref()
+            .and_then(crate::geometry::GeometryStats::parse);
+        let kept_extra_stats = stat.extra_stats.clone().filter(|_| geometry.is_none());
         Self {
             min_value: stat.min_value.clone(),
             max_value: stat.max_value.clone(),
@@ -630,6 +657,8 @@ impl ColumnStats {
             contains_nan: stat.contains_nan,
             any_valid,
             bounds_unknown: !any_valid && has_rows,
+            geometry,
+            kept_extra_stats,
         }
     }
 
@@ -648,6 +677,11 @@ impl ColumnStats {
             contains_nan: stat.contains_nan,
             any_valid: true,
             bounds_unknown: false,
+            geometry: stat
+                .extra_stats
+                .as_deref()
+                .and_then(crate::geometry::GeometryStats::parse),
+            kept_extra_stats: None,
         }
     }
 
@@ -662,6 +696,8 @@ impl ColumnStats {
             contains_nan: stat.contains_nan,
             any_valid: stat.any_valid,
             bounds_unknown: false,
+            geometry: None,
+            kept_extra_stats: None,
         }
     }
 
@@ -678,6 +714,8 @@ impl ColumnStats {
             contains_nan: None,
             any_valid: true,
             bounds_unknown: false,
+            geometry: None,
+            kept_extra_stats: None,
         }
     }
 
@@ -698,6 +736,8 @@ impl ColumnStats {
             contains_nan: None,
             any_valid: value.is_some() && count > 0,
             bounds_unknown: false,
+            geometry: None,
+            kept_extra_stats: None,
         }
     }
 
@@ -754,9 +794,15 @@ impl ColumnStats {
             }
             self.min_value = new.min_value.clone();
             self.max_value = new.max_value.clone();
+            self.geometry = new.geometry.clone();
             self.any_valid = true;
             return;
         }
+        // A box covers the values only while every one merged in had one.
+        self.geometry = match (self.geometry.take(), &new.geometry) {
+            (Some(current), Some(new)) => Some(current.merge(new)),
+            _ => None,
+        };
         let widen = |stored: &mut Option<String>, value: &Option<String>, keep: Ordering| {
             *stored = match (stored.take(), value) {
                 (Some(current), Some(value)) => {
@@ -785,7 +831,11 @@ impl ColumnStats {
             max_value: stored(&self.max_value),
             contains_null: self.null_count.map(|nulls| nulls > 0),
             contains_nan: self.contains_nan,
-            has_extra_stats: false,
+            extra_stats: self
+                .geometry
+                .as_ref()
+                .map(crate::geometry::GeometryStats::encode)
+                .or_else(|| self.kept_extra_stats.clone()),
         }
     }
 }
@@ -873,15 +923,11 @@ pub fn merge_table_column_stats(
     use std::collections::BTreeMap;
 
     let mut merged: BTreeMap<i64, ColumnStats> = BTreeMap::new();
-    let mut extra = std::collections::BTreeSet::new();
     if stored.initialized {
         for stat in &stored.columns {
             let mut stats = ColumnStats::from_global(stat, stored.has_rows);
             if null_only.contains(&stat.column_id) {
                 stats.bounds_unknown = false;
-            }
-            if stat.has_extra_stats {
-                extra.insert(stat.column_id);
             }
             merged.insert(stat.column_id, stats);
         }
@@ -899,10 +945,7 @@ pub fn merge_table_column_stats(
     merged
         .into_iter()
         .filter(|(column_id, _)| !stored.initialized || !added.contains(column_id))
-        .map(|(column_id, stats)| GlobalColumnStat {
-            has_extra_stats: extra.contains(&column_id),
-            ..stats.to_global(column_id)
-        })
+        .map(|(column_id, stats)| stats.to_global(column_id))
         .collect()
 }
 
@@ -2087,6 +2130,7 @@ mod tests {
         null_count: Option<i64>,
     ) -> FileColumnStat {
         FileColumnStat {
+            extra_stats: None,
             column_id,
             min_value: min.map(str::to_string),
             max_value: max.map(str::to_string),
@@ -2098,6 +2142,7 @@ mod tests {
 
     fn fcs_nan(contains_nan: Option<bool>) -> FileColumnStat {
         FileColumnStat {
+            extra_stats: None,
             contains_nan,
             ..fcs(1, Some("1.0"), Some("2.0"), Some(0))
         }
@@ -2147,7 +2192,7 @@ mod tests {
                 max_value: Some("10".to_string()),
                 contains_null: Some(true),
                 contains_nan: None, // per-file contains_nan always None ⇒ unknown
-                has_extra_stats: false,
+                extra_stats: None,
             }]
         );
     }
@@ -2168,7 +2213,7 @@ mod tests {
                 max_value: None,
                 contains_null: None,
                 contains_nan: None,
-                has_extra_stats: false,
+                extra_stats: None,
             }]
         );
     }
@@ -2198,7 +2243,7 @@ mod tests {
             max_value: bounds.map(|b| b.1.to_string()),
             contains_null: null,
             contains_nan: Some(false),
-            has_extra_stats: false,
+            extra_stats: None,
         }
     }
 
@@ -2257,7 +2302,7 @@ mod tests {
                 max_value: Some("10".to_string()),
                 contains_null: Some(false),
                 contains_nan: None,
-                has_extra_stats: false,
+                extra_stats: None,
             }]
         );
 
@@ -2331,7 +2376,7 @@ mod tests {
                 max_value: Some("3".to_string()),
                 contains_null: Some(true),
                 contains_nan: None,
-                has_extra_stats: false,
+                extra_stats: None,
             }]
         );
     }
@@ -2410,7 +2455,7 @@ mod tests {
                 max_value: None,
                 contains_null: None,
                 contains_nan: None,
-                has_extra_stats: false,
+                extra_stats: None,
             }]
         );
         // The rows of an emptied table take the next write's bounds; its
@@ -2436,10 +2481,12 @@ mod tests {
     #[test]
     fn global_rollup_skips_all_null_files() {
         let all_null = FileColumnStat {
+            extra_stats: None,
             value_count: Some(0),
             ..fcs(1, None, None, Some(1))
         };
         let values = FileColumnStat {
+            extra_stats: None,
             value_count: Some(12),
             ..fcs(1, Some("s05"), Some("s16"), Some(0))
         };
@@ -2556,6 +2603,7 @@ mod tests {
     fn file_stats_merge_as_official() {
         let file = |column_id: i64, bounds: Option<(&str, &str)>, values: i64, nulls: i64| {
             FileColumnStat {
+                extra_stats: None,
                 column_id,
                 min_value: bounds.map(|b| b.0.to_string()),
                 max_value: bounds.map(|b| b.1.to_string()),
@@ -2631,7 +2679,7 @@ mod tests {
                 max_value: None,
                 contains_null: None,
                 contains_nan: None,
-                has_extra_stats: false,
+                extra_stats: None,
             }]
         );
         // A NaN-bearing file's bounds still widen; its flag ORs in.
@@ -2639,6 +2687,7 @@ mod tests {
             table(vec![stored(1, Some(false), Some(("1.0", "3.0")))]),
             &none(),
             &[vec![FileColumnStat {
+                extra_stats: None,
                 contains_nan: Some(true),
                 ..file(1, Some(("7.0", "7.0")), 2, 0)
             }]],
@@ -2821,6 +2870,7 @@ mod merge_regression_tests {
     fn a_null_file_before_values_keeps_their_bounds() {
         let file = |min: Option<&str>, nulls: i64, values: i64| {
             vec![FileColumnStat {
+                extra_stats: None,
                 column_id: 2,
                 min_value: min.map(str::to_string),
                 max_value: min.map(str::to_string),
@@ -2850,6 +2900,7 @@ mod merge_regression_tests {
     fn a_boundless_nan_file_leaves_a_row_without_bounds() {
         let file = |bounds: Option<(&str, &str)>, nan: bool| {
             vec![FileColumnStat {
+                extra_stats: None,
                 column_id: 4,
                 min_value: bounds.map(|b| b.0.to_string()),
                 max_value: bounds.map(|b| b.1.to_string()),
@@ -2879,6 +2930,7 @@ mod merge_regression_tests {
     fn a_nul_bound_is_stored_as_null() {
         let file = |min: &str, max: &str| {
             vec![FileColumnStat {
+                extra_stats: None,
                 column_id: 3,
                 min_value: Some(min.to_string()),
                 max_value: Some(max.to_string()),

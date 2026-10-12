@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ids), and the positions found logged and recorded as the keyed `_from` methods record theirs; the
   outcome and the catalog rows are those of `delete_rowids` over the same ids. A NULL id, or a plan
   that is not one `Int64` column, is refused with `InvalidConfig` before anything is written.
+- Geometry columns as DuckDB's DuckLake stores them: a `geoarrow.wkb` field is written as a
+  `geometry` column in a Parquet `GEOMETRY` column with its box and shapes in `extra_stats`, and a
+  `geometry` column reads back as `geoarrow.wkb`.
 
 ### Deprecated
 
@@ -91,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `delete_by_keys` and `upsert_by_keys` read each matched file's existing deletions when they
   record that file's new ones, rather than holding every matched file's deletions from the match
   to the commit. What is matched and written is unchanged.
+- **BREAKING**: `ColumnStat` and `FileColumnStat` gain `extra_stats`, and
+  `GlobalColumnStat::has_extra_stats` becomes `extra_stats`, the row's text.
 
 ### Fixed
 

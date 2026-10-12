@@ -228,7 +228,8 @@ The `DuckLakeTable` provider handles URL resolution by:
 - DuckLake types are stored as strings in catalog
 - Type mapping handles SQL type aliases (e.g., "bigint" -> Int64,
   "text" -> Utf8)
-- Geometry types are mapped to Binary (WKB format)
+- Geometry columns read and write as `geoarrow.wkb` Binary, stored as DuckDB's DuckLake
+  stores them (`src/geometry.rs`)
 - Nested types (lists, structs, maps) are supported, including inlining; their
   statistics do not prune files
 - Inlined writers preserve DuckLake encodings. SQLite uses text for temporal values;

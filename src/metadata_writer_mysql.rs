@@ -2485,7 +2485,7 @@ async fn insert_file_column_stats(
             "INSERT INTO ducklake_file_column_stats
                  (data_file_id, table_id, column_id, column_size_bytes,
                   value_count, null_count, min_value, max_value, contains_nan, extra_stats)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(data_file_id)
         .bind(table_id)
@@ -2496,6 +2496,7 @@ async fn insert_file_column_stats(
         .bind(stat.min_value.as_deref())
         .bind(stat.max_value.as_deref())
         .bind(stat.contains_nan)
+        .bind(stat.extra_stats.as_deref())
         .execute(&mut **tx)
         .await?;
     }
@@ -2870,7 +2871,7 @@ async fn load_table_stats(
             contains_nan: row.try_get(2)?,
             min_value: row.try_get(3)?,
             max_value: row.try_get(4)?,
-            has_extra_stats: row.try_get::<Option<String>, _>(5)?.is_some(),
+            extra_stats: row.try_get(5)?,
         });
     }
     Ok(crate::stats_encode::StoredTableStats {
@@ -3038,17 +3039,6 @@ async fn store_table_column_stats(
     table_id: i64,
     globals: Vec<crate::stats_encode::GlobalColumnStat>,
 ) -> Result<()> {
-    // A kept row keeps its `extra_stats` (a `GEOMETRY` column's bounds), which
-    // this crate does not compute.
-    let extra: std::collections::HashMap<i64, String> = sqlx::query_as(
-        "SELECT column_id, extra_stats FROM ducklake_table_column_stats
-         WHERE table_id = ? AND extra_stats IS NOT NULL",
-    )
-    .bind(table_id)
-    .fetch_all(&mut **tx)
-    .await?
-    .into_iter()
-    .collect();
     sqlx::query("DELETE FROM ducklake_table_column_stats WHERE table_id = ?")
         .bind(table_id)
         .execute(&mut **tx)
@@ -3065,7 +3055,7 @@ async fn store_table_column_stats(
         .bind(g.contains_nan)
         .bind(g.min_value)
         .bind(g.max_value)
-        .bind(extra.get(&g.column_id).filter(|_| g.has_extra_stats))
+        .bind(g.extra_stats)
         .execute(&mut **tx)
         .await?;
     }

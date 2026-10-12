@@ -245,10 +245,31 @@ the read backend: `--no-default-features --features metadata-duckdb` (requires
 | Integers / floats / boolean           |    ✅     |                                                              |
 | Strings / dates / timestamps          |    ✅     |                                                              |
 | Decimal (precision & scale)           |    ✅     |                                                              |
-| Geometry                              |    ✅     | Mapped to `Binary` (WKB)                                     |
+| Geometry                              |    ✅     | `geoarrow.wkb`; top-level columns only, see below            |
 | Complex / nested (list, struct, map)  | Supported | Recursive types, nullable evolution, inlining; no pruning       |
 | `NULL` type                           | Read only | An Arrow `Null` column is written as `varchar`                  |
 | Variant                               |    ❌     | Tables with a `VARIANT` column cannot be read                |
+
+### Geometry
+
+Geometry columns are stored as DuckDB's DuckLake extension stores them, so each side reads
+the other's:
+
+- **Arrow type.** A `geometry` column reads as `Binary` WKB marked with the
+  `geoarrow.wkb` extension type, and a written field marked `geoarrow.wkb` becomes a
+  `geometry` column. Any other GeoArrow encoding (`geoarrow.point`, `geoarrow.wkt`, ...)
+  is refused; encode it as WKB first. Plain `Binary` stays `blob`.
+- **Files.** Values are WKB in a Parquet column with the `GEOMETRY` logical type
+  (the `parquet` crate's `geospatial` feature).
+- **No CRS.** DuckDB keeps none in the lake, neither in the catalog type nor in the
+  Parquet type, so a CRS on a written field is left out. Keep it beside the lake.
+- **Statistics.** `min_value` and `max_value` stay `NULL`; `extra_stats` holds the bounding
+  box and the shapes present, as DuckDB writes it:
+  `{"bbox": {"xmin": ..., "mmax": ...}, "types": ["point", "linestring_z"]}`.
+  The table's roll-up has a box only when every live file has one. Scans do not prune on
+  the box.
+- **Nesting.** A geometry inside a struct, list or map is refused on write, and one written
+  by DuckDB reads back as WKB without the extension type.
 
 ### Column defaults
 
@@ -894,8 +915,9 @@ last byte in its first 256 below `0x7F` (`0xFF` for a blob), incremented; a file
 maximum has no such byte keeps no bounds for the column. A file's string bound holding a
 NUL byte is kept as official keeps it, except on PostgreSQL, whose text holds none: there
 the file records no bound. A table-wide bound holding a NUL byte is stored as NULL, as
-official stores it. Official's `extra_stats` (its `GEOMETRY` and `VARIANT` statistics) are
-kept as they are.
+official stores it. A `GEOMETRY` column's `extra_stats` are computed and merged (see
+[Geometry](#geometry)); official's other `extra_stats` (its `VARIANT` statistics) are kept as
+they are.
 
 `ducklake_table_stats.record_count` follows official's (DuckDB 2.0.1): inserts and
 inlined inserts add their rows, and a commit that drops data files subtracts the rows

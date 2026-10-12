@@ -25,6 +25,7 @@ use crate::catalog_version::{
     require_migratable, require_writable,
 };
 use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
+use crate::metadata_pool_postgres::LakePool;
 use crate::metadata_provider::{TagObjectType, TagTarget};
 use crate::metadata_writer::{
     ColumnDef, CommitIds, ConflictScope, DataFileInfo, ExistingCatalogColumn, MetadataWriter,
@@ -419,7 +420,7 @@ const SQL_MAX_FILE_ID: &str = "SELECT GREATEST(
 /// implementations, including DuckDB's `ducklake` extension.
 #[derive(Debug, Clone)]
 pub struct PostgresSingleCatalogMetadataWriter {
-    pool: PgPool,
+    pool: LakePool,
     commit_guard: Option<Arc<dyn PostgresCommitGuard>>,
     data_inlining_row_limit: Option<usize>,
     reserved_tables: ReservedTables,
@@ -450,6 +451,14 @@ impl PostgresSingleCatalogMetadataWriter {
     /// [`crate::metadata_provider_postgres::PostgresMetadataProvider`]). Reads
     /// the catalog's layout version and runs no DDL, as [`Self::new`] does.
     pub async fn from_pool(pool: PgPool) -> Result<Self> {
+        Self::from_lake(LakePool::new(pool)).await
+    }
+
+    /// Adopt the lake in `pool`'s schema, sharing the pool with every other
+    /// lake on it. Reads the catalog's layout version and runs no DDL, as
+    /// [`Self::new`] does; [`MetadataWriter::initialize_schema`] creates the
+    /// schema and the catalog in a database without them.
+    pub async fn from_lake(pool: LakePool) -> Result<Self> {
         require_writable(
             &catalog_state(&pool).await?,
             "PostgresSingleCatalogMetadataWriter::migrate",
@@ -486,6 +495,14 @@ impl PostgresSingleCatalogMetadataWriter {
     /// is.
     fn create_catalog(&self, format: DuckLakeFormat) -> Result<()> {
         self.block_on(async {
+            if let Some(schema) = self.pool.schema() {
+                // Quoted by `LakePool::in_schema`.
+                sqlx::query(AssertSqlSafe(format!(
+                    "CREATE SCHEMA IF NOT EXISTS {schema}"
+                )))
+                .execute(self.pool.pool())
+                .await?;
+            }
             match catalog_state(&self.pool).await? {
                 CatalogState::Absent => upgrade_and_stamp(&self.pool, Some(format)).await,
                 state => require_writable(&state, "PostgresSingleCatalogMetadataWriter::migrate"),
@@ -510,6 +527,13 @@ impl PostgresSingleCatalogMetadataWriter {
     /// left alone. Stop every writer of the catalog first: a release that does
     /// not write the format cannot write the catalog afterwards.
     pub async fn migrate_pool_to_ducklake_format(pool: &PgPool) -> Result<()> {
+        Self::migrate_lake_to_ducklake_format(&LakePool::new(pool.clone())).await
+    }
+
+    /// Convert the catalog of the lake behind `pool` to the DuckLake
+    /// [`DUCKLAKE_FORMAT`] format, as [`Self::migrate_pool_to_ducklake_format`]
+    /// does.
+    pub async fn migrate_lake_to_ducklake_format(pool: &LakePool) -> Result<()> {
         use crate::metadata_writer as shared;
         const MIGRATION: &str = "migrate_to_ducklake_format";
         use crate::metadata_writer_postgres::quote_ident;
@@ -604,6 +628,12 @@ impl PostgresSingleCatalogMetadataWriter {
     /// version, in one transaction. A catalog official DuckDB created is
     /// refused. Opening a writer never migrates.
     pub async fn migrate_pool(pool: &PgPool) -> Result<()> {
+        Self::migrate_lake(&LakePool::new(pool.clone())).await
+    }
+
+    /// Bring the catalog of the lake behind `pool` to the layout this release
+    /// writes, as [`Self::migrate_pool`] does.
+    pub async fn migrate_lake(pool: &LakePool) -> Result<()> {
         let state = catalog_state(pool).await?;
         match state {
             CatalogState::Absent => Err(crate::DuckLakeError::InvalidConfig(
@@ -888,7 +918,7 @@ async fn connect(connection_string: &str, max_connections: u32) -> Result<PgPool
 
 /// The catalog's state from its version rows; [`CatalogState::Absent`] when
 /// it has no `ducklake_metadata` table.
-async fn catalog_state(pool: &PgPool) -> Result<CatalogState> {
+async fn catalog_state(pool: &LakePool) -> Result<CatalogState> {
     crate::metadata_provider_postgres::catalog_state(pool, &SINGLE_CATALOG).await
 }
 
@@ -1046,7 +1076,7 @@ where
 /// its tables get that format's shape and it records the format. An existing
 /// catalog keeps its format, and one that records [`DUCKLAKE_FORMAT`] gets the
 /// tables and columns of that format it lacks.
-async fn upgrade_and_stamp(pool: &PgPool, create: Option<DuckLakeFormat>) -> Result<()> {
+async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> Result<()> {
     let mut tx = pool.begin().await?;
     // Creations and migrations of the catalog run one after another: each
     // holds this lock until its transaction ends. It is the two-key form,
@@ -1371,7 +1401,7 @@ async fn add_official_columns(conn: &mut sqlx::PgConnection) -> Result<()> {
 /// table keeps the original's owner, grants and indexes, and its identity
 /// sequence the original's grants; a table views depend on is refused, as
 /// dropping it would drop them.
-async fn order_positional_tables(pool: &PgPool) -> Result<()> {
+async fn order_positional_tables(pool: &LakePool) -> Result<()> {
     for (table, id, columns) in POSITIONAL_TABLES {
         let expected = positional_columns(columns)
             .into_iter()
@@ -2409,7 +2439,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         self.block_on(async {
             // Staged commits create the registry on demand; without it there is
             // nothing inlined to drop.
-            if !crate::PostgresMetadataProvider::from_pool(self.pool.clone())
+            if !crate::PostgresMetadataProvider::from_lake(self.pool.clone())
                 .has_inlined_data_registry()
                 .await?
             {
@@ -2658,7 +2688,8 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         identity: &str,
         operation: Box<dyn FnOnce() -> Result<()> + '_>,
     ) -> Result<()> {
-        with_postgres_commit_lock(&self.pool, &format!("single:{identity}"), operation)
+        let lake = self.pool.schema().unwrap_or("");
+        with_postgres_commit_lock(&self.pool, &format!("single:{lake}:{identity}"), operation)
     }
 
     fn catalog_encrypted(&self) -> Result<bool> {

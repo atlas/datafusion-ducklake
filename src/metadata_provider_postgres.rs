@@ -1,7 +1,7 @@
 //! PostgreSQL metadata provider for DuckLake catalogs.
 
 use crate::Result;
-use crate::catalog_read_transaction::{CatalogConnection, ReadTransaction, catalog_connection};
+use crate::catalog_read_transaction::{CatalogConnection, ReadTransaction};
 use crate::catalog_version::{
     CatalogState, Layout, MULTICATALOG_LAYOUT_VERSION_KEY, SINGLE_CATALOG, classify,
     require_readable,
@@ -10,6 +10,7 @@ use crate::inlined_filter::{
     InlinedDataScan, InlinedFilter, InlinedScanRead, InlinedSqlBind, InlinedSqlDialect,
     render_inlined_filter,
 };
+use crate::metadata_pool_postgres::LakePool;
 use crate::metadata_provider::{
     ColumnTag, ColumnWithTable, ConsistentRead, DataFileChange, DeleteFileChange,
     DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData,
@@ -537,21 +538,14 @@ impl SnapshotExportProbe {
     /// briefly when it races another task for the pool's last free place and
     /// loses), the connection fails, or the export fails with an error other
     /// than the server lacking the function, the privilege or the feature.
-    async fn supported(&self, pool: &PgPool) -> bool {
+    async fn supported(&self, pool: &LakePool) -> bool {
         match self.0.load(std::sync::atomic::Ordering::Acquire) {
             Self::SUPPORTED => return true,
             Self::UNSUPPORTED => return false,
             _ => {},
         }
-        let mut connection = match pool.try_acquire() {
-            Some(connection) => connection,
-            None if pool.size() < pool.options().get_max_connections() => {
-                match pool.acquire().await {
-                    Ok(connection) => connection,
-                    Err(_) => return false,
-                }
-            },
-            None => return false,
+        let Some(mut connection) = pool.try_acquire().await else {
+            return false;
         };
         if let Err(error) = sqlx::raw_sql(CONSISTENT_READ_BEGIN)
             .execute(&mut *connection)
@@ -617,7 +611,7 @@ impl SnapshotExportProbe {
 /// returned: it fails the exporting transaction.
 pub(crate) async fn begin_read_at_snapshot_of(
     exporting: &mut PgConnection,
-    pool: &PgPool,
+    pool: &LakePool,
     probe: &SnapshotExportProbe,
 ) -> Result<Option<ReadTransaction<Postgres>>> {
     if !probe.supported(pool).await {
@@ -631,7 +625,11 @@ pub(crate) async fn begin_read_at_snapshot_of(
     if snapshot.is_empty() || !snapshot.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return Ok(None);
     }
-    let Some(read) = ReadTransaction::try_begin(pool, &[CONSISTENT_READ_BEGIN]).await else {
+    let Some(connection) = pool.try_acquire().await else {
+        return Ok(None);
+    };
+    let Some(read) = ReadTransaction::try_begin_on(connection, &[CONSISTENT_READ_BEGIN]).await
+    else {
         return Ok(None);
     };
     let imported = match read.connection().await {
@@ -937,12 +935,15 @@ impl SchemaCapabilities {
     /// The SQL that probes each capability, by bit (see [`Self::from_bits`]).
     const PROBES: [&'static str; CAPABILITY_BITS] = [
         "EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_name = 'ducklake_data_file' AND column_name = 'partial_max')",
+                 WHERE table_schema = current_schema()
+                   AND table_name = 'ducklake_data_file' AND column_name = 'partial_max')",
         "to_regclass('ducklake_schema_versions') IS NOT NULL",
         "EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_name = 'ducklake_schema_versions' AND column_name = 'table_id')",
+                 WHERE table_schema = current_schema()
+                   AND table_name = 'ducklake_schema_versions' AND column_name = 'table_id')",
         "EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_name = 'ducklake_data_file' AND column_name = 'partition_id')",
+                 WHERE table_schema = current_schema()
+                   AND table_name = 'ducklake_data_file' AND column_name = 'partition_id')",
         "to_regclass('ducklake_inlined_data_tables') IS NOT NULL",
         "to_regclass('ducklake_view') IS NOT NULL",
         "to_regclass('ducklake_file_column_stats') IS NOT NULL",
@@ -2080,7 +2081,7 @@ impl InlinedDeletionTables {
 /// PostgreSQL-based metadata provider for DuckLake catalogs.
 #[derive(Debug, Clone)]
 pub struct PostgresMetadataProvider {
-    pub pool: PgPool,
+    pub pool: LakePool,
     // The optional-schema capabilities found present (see `CapabilityMemo`).
     // `Arc` so derived `Clone` shares the memo across provider clones.
     schema_capabilities: Arc<CapabilityMemo>,
@@ -2139,14 +2140,7 @@ impl PostgresMetadataProvider {
         })
         .await?;
 
-        Ok(Self {
-            pool,
-            schema_capabilities: Arc::default(),
-            snapshot_export: Arc::default(),
-            inlined_deletion_tables: Arc::default(),
-            read: None,
-            readable: Arc::default(),
-        })
+        Ok(Self::from_lake(LakePool::new(pool)))
     }
 
     /// Creates a provider over an existing connection pool. Replaces
@@ -2163,6 +2157,12 @@ impl PostgresMetadataProvider {
     /// is block the runtime its own connections came from. `new` leaves nothing to
     /// arrange, opening the whole pool on the catalog runtime.
     pub fn from_pool(pool: PgPool) -> Self {
+        Self::from_lake(LakePool::new(pool))
+    }
+
+    /// Creates a provider for the lake in `pool`'s schema, sharing the pool
+    /// with every other lake on it.
+    pub fn from_lake(pool: LakePool) -> Self {
         Self {
             pool,
             schema_capabilities: Arc::default(),
@@ -2174,12 +2174,19 @@ impl PostgresMetadataProvider {
     }
 
     /// The connection for one catalog statement: the consistent read's while
-    /// this provider is bound to an open one, else one from the pool. See
-    /// [`catalog_connection`] for how long to hold it. The first refuses a
-    /// catalog this release must not read.
+    /// this provider is bound to an open one, else one from the pool, its
+    /// names reaching the lake. See
+    /// [`catalog_connection`](crate::catalog_read_transaction::catalog_connection)
+    /// for how long to hold it. The first refuses a catalog this release must
+    /// not read.
     async fn connection(&self) -> Result<CatalogConnection<'_, Postgres>> {
         self.require_readable().await?;
-        Ok(catalog_connection(self.read.as_deref(), &self.pool).await?)
+        if let Some(read) = self.read.as_deref()
+            && let Some(connection) = read.connection().await
+        {
+            return Ok(CatalogConnection::InRead(connection));
+        }
+        Ok(CatalogConnection::Pooled(self.pool.acquire().await?))
     }
 
     /// Refuse a catalog this release must not read (see [`require_readable`]),
@@ -2599,7 +2606,10 @@ impl PostgresMetadataProvider {
 /// `ducklake_catalog`, which only the multicatalog layout has. So is one that
 /// records only a DuckLake format: official DuckDB's catalog, or a
 /// multicatalog store, which records its format too.
-pub(crate) async fn catalog_state(pool: &PgPool, layout: &Layout) -> Result<CatalogState> {
+pub(crate) async fn catalog_state<'p, E>(pool: E, layout: &Layout) -> Result<CatalogState>
+where
+    E: sqlx::PgExecutor<'p> + Copy,
+{
     let read = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT key, value FROM ducklake_metadata WHERE key IN {}",
         layout.sql_keys()
@@ -2649,10 +2659,9 @@ impl MetadataProvider for PostgresMetadataProvider {
             return Ok(Some(ConsistentRead::within(Arc::new(self.clone()))));
         }
         block_on(self.require_readable())?;
-        let read = Arc::new(block_on(ReadTransaction::begin(
-            &self.pool,
-            &[CONSISTENT_READ_BEGIN],
-        ))?);
+        let read = Arc::new(block_on(async {
+            ReadTransaction::begin_on(self.pool.acquire().await?, &[CONSISTENT_READ_BEGIN]).await
+        })?);
         let provider = Self {
             read: Some(Arc::clone(&read)),
             ..self.clone()

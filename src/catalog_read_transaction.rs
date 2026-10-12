@@ -74,6 +74,15 @@ where
             },
             None => return None,
         };
+        Self::try_begin_on(connection, begin).await
+    }
+
+    /// Begin as [`Self::try_begin`] does, on `connection`: `None` when the
+    /// transaction cannot begin on it.
+    pub(crate) async fn try_begin_on(
+        connection: PoolConnection<DB>,
+        begin: &[&'static str],
+    ) -> Option<Self> {
         match Self::begin_on(connection, begin).await {
             Ok(read) => Some(read),
             Err(error) => {
@@ -85,7 +94,7 @@ where
 
     /// Run `begin` on `connection`, statement by statement; the last one
     /// starts the transaction.
-    async fn begin_on(
+    pub(crate) async fn begin_on(
         mut connection: PoolConnection<DB>,
         begin: &[&'static str],
     ) -> std::result::Result<Self, sqlx::Error> {

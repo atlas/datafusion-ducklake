@@ -15,6 +15,7 @@ use crate::catalog_version::{
 };
 use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
 use crate::inlined_reclaim::SUPERSEDED_INLINED_TABLES_SQL;
+use crate::metadata_pool_postgres::Begin;
 use crate::metadata_provider::{InlinedSystemColumns, TagObjectType, TagTarget, block_on};
 use crate::metadata_provider_postgres::catalog_state;
 use crate::metadata_provider_postgres::{catalog_inlined_system_columns, inlined_table_layout};
@@ -5810,12 +5811,15 @@ const SQL_TABLE_INLINING_COLUMNS_POSTGRES: &str = "SELECT t.table_name, c.column
 /// ([`MetadataWriter::table_data_inlining_row_limit`]). On the multi-catalog
 /// layout (`catalog_id`) the schema is looked up in that catalog and a setting
 /// of the catalog stands in for the catalog-wide one.
-pub(crate) async fn postgres_inlining_limit_by_name(
-    pool: &PgPool,
+pub(crate) async fn postgres_inlining_limit_by_name<'p, E>(
+    pool: E,
     catalog_id: Option<i64>,
     schema_name: &str,
     table_name: &str,
-) -> Result<usize> {
+) -> Result<usize>
+where
+    E: sqlx::PgExecutor<'p> + Copy,
+{
     let (settings, schema_id, table_id) = postgres_scoped_setting_rows(
         pool,
         catalog_id,
@@ -5830,13 +5834,16 @@ pub(crate) async fn postgres_inlining_limit_by_name(
 /// [`MetadataWriter::table_setting`] on PostgreSQL: on the multi-catalog
 /// layout (`catalog_id`), a catalog-scoped setting outranks a catalog-wide
 /// one with no scope.
-pub(crate) async fn postgres_table_setting_by_name(
-    pool: &PgPool,
+pub(crate) async fn postgres_table_setting_by_name<'p, E>(
+    pool: E,
     catalog_id: Option<i64>,
     schema_name: &str,
     table_name: &str,
     key: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<String>>
+where
+    E: sqlx::PgExecutor<'p> + Copy,
+{
     let (settings, schema_id, table_id) =
         postgres_scoped_setting_rows(pool, catalog_id, schema_name, table_name, key).await?;
     Ok(crate::metadata_writer::scoped_setting_of(
@@ -5849,8 +5856,8 @@ pub(crate) async fn postgres_table_setting_by_name(
 /// no scope), with the live ids of `schema_name` and its `table_name` when
 /// they exist.
 #[allow(clippy::type_complexity)]
-async fn postgres_scoped_setting_rows(
-    pool: &PgPool,
+async fn postgres_scoped_setting_rows<'p, E>(
+    pool: E,
     catalog_id: Option<i64>,
     schema_name: &str,
     table_name: &str,
@@ -5859,7 +5866,10 @@ async fn postgres_scoped_setting_rows(
     Vec<(Option<String>, Option<i64>, String)>,
     Option<i64>,
     Option<i64>,
-)> {
+)>
+where
+    E: sqlx::PgExecutor<'p> + Copy,
+{
     let schema_id: Option<i64> = match catalog_id {
         Some(catalog_id) => {
             sqlx::query_scalar(
@@ -5920,7 +5930,7 @@ async fn postgres_scoped_setting_rows(
 /// [`MetadataWriter::set_schema_setting`] on PostgreSQL. On the multi-catalog
 /// layout (`catalog_id`) the schema must belong to that catalog.
 pub(crate) fn set_postgres_schema_setting(
-    pool: &PgPool,
+    pool: &impl Begin,
     guard: Option<&dyn PostgresCommitGuard>,
     catalog_id: Option<i64>,
     schema_id: i64,
@@ -5932,7 +5942,7 @@ pub(crate) fn set_postgres_schema_setting(
     let value = crate::metadata_writer::normalize_scoped_setting_value(&key, value)?;
     let value = value.as_str();
     block_on(async {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_catalog().await?;
         let live: Option<i64> = sqlx::query_scalar(
             "SELECT schema_id FROM ducklake_schema
              WHERE schema_id = $1 AND end_snapshot IS NULL FOR UPDATE",
@@ -5998,7 +6008,7 @@ pub(crate) fn set_postgres_schema_setting(
 }
 
 pub(crate) fn set_postgres_table_setting(
-    pool: &PgPool,
+    pool: &impl Begin,
     guard: Option<&dyn PostgresCommitGuard>,
     catalog_id: Option<i64>,
     table_id: i64,
@@ -6010,7 +6020,7 @@ pub(crate) fn set_postgres_table_setting(
     let value = crate::metadata_writer::normalize_scoped_setting_value(&key, value)?;
     let value = value.as_str();
     block_on(async {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_catalog().await?;
         if let Some(catalog_id) = catalog_id {
             assert_table_in_catalog(catalog_id, table_id, &mut tx).await?;
         }
@@ -6092,7 +6102,7 @@ pub(crate) async fn drop_empty_superseded_inlined_tables_in(
 }
 
 pub(crate) fn with_postgres_commit_lock(
-    pool: &PgPool,
+    pool: &impl Begin,
     identity: &str,
     operation: Box<dyn FnOnce() -> Result<()> + '_>,
 ) -> Result<()> {
@@ -6103,7 +6113,7 @@ pub(crate) fn with_postgres_commit_lock(
     // runtime, as a transaction's drop needs one: the caller's thread may
     // have none, here or while unwinding a panic of the operation.
     let tx = crate::metadata_provider::OnCatalogRuntime::new(block_on(async {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_catalog().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(identity)
             .execute(&mut *tx)

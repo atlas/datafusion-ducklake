@@ -1377,7 +1377,8 @@ impl MetadataProvider for MulticatalogProvider {
                 if !in_transaction {
                     return Ok(None);
                 }
-                begin_read_at_snapshot_of(connection, &self.pool, &self.snapshot_export).await
+                let pool = crate::LakePool::new(self.pool.clone());
+                begin_read_at_snapshot_of(connection, &pool, &self.snapshot_export).await
             })
             .await
         })?;

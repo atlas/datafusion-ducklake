@@ -1321,7 +1321,10 @@ async fn relation_exists(conn: &mut sqlx::PgConnection, name: &str) -> Result<bo
 /// invalid index, which an interrupted `CREATE INDEX CONCURRENTLY` leaves, is
 /// dropped and built again.
 async fn create_missing_tables(conn: &mut sqlx::PgConnection) -> Result<()> {
-    for ddl in SQL_CREATE_TABLES {
+    for ddl in SQL_CREATE_TABLES
+        .iter()
+        .chain(&crate::overlay_postgres::SQL_CREATE_OVERLAY_TABLES)
+    {
         let name = created_name(ddl);
         let invalid: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_index

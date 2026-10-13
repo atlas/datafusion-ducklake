@@ -113,6 +113,10 @@ official DuckLake**, which has one `version` and migrates from it when attached 
   release would read, write or clean up wrongly; an addition older releases can ignore, such
   as an index or a nullable column whose NULL keeps the old meaning, leaves it. It never goes
   down. Official has one `version` that must match exactly; it has no minimum.
+- Single-catalog layout version 4 adds, on PostgreSQL, the overlay tables (`ducklake_overlay`,
+  `ducklake_overlay_inlined_delete`, `ducklake_overlay_delete_file`), which official DuckDB
+  ignores. A release at version 3 ignores them too, so the minimum version stays 3. `migrate`
+  creates them; the other backends gain nothing at version 4.
 - Single-catalog layout version 3, with minimum version 3, does what follows; the writer's
   `migrate` brings a catalog an earlier release created to it, so stop every older release
   before migrating. There is no rollback. Release 0.9 checks no layout version and must not

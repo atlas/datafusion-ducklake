@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and delete files (`MatchedRows`), the read half of a keyed write decided row by row.
 - `PostgresSingleCatalogMetadataWriter::data_path` reads a lake's data path as set or not, and a
   commit to a single-catalog PostgreSQL lake needs only row privileges.
+- Overlays on single-catalog PostgreSQL: `OverlayBaseProvider` and `DuckLakeOverlayTable` read a
+  table layered over another at a pinned base snapshot, less the rows it hides. Single-catalog
+  layout version 4 adds the overlay tables; `migrate` creates them.
 
 ### Deprecated
 

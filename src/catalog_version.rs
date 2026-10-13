@@ -59,7 +59,14 @@ pub const MULTICATALOG_LAYOUT_VERSION_KEY: &str = "datafusion_ducklake_multicata
 /// A release at version 2 declares an inlined `timestamptz` column
 /// `TIMESTAMP`, and writes and compares the two time columns without an
 /// offset, so [`MIN_VERSION`] is 3.
-pub const LAYOUT_VERSION: u64 = 3;
+///
+/// Version 4 adds, on PostgreSQL, the overlay tables of
+/// [`crate::overlay_postgres`] (`ducklake_overlay`,
+/// `ducklake_overlay_inlined_delete`, `ducklake_overlay_delete_file`). A
+/// release at version 3 ignores them, and the single-catalog PostgreSQL
+/// writer cleans up no files, so [`MIN_VERSION`] stays 3. The other
+/// single-catalog backends gain nothing at version 4.
+pub const LAYOUT_VERSION: u64 = 4;
 
 /// The multicatalog layout version this release writes. Version 2 adds the
 /// `(table_id, column_id)` file-statistics index (#403). Version 3 gives the

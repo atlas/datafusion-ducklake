@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `geometry` column reads back as `geoarrow.wkb`.
 - The single-catalog PostgreSQL writer commits SQL `DELETE`, `UPDATE` and `MERGE`, keyed mutations
   and the unstaged delete commits (`commit_deletes`, `register_data_files_with_deletes`).
+- `DuckLakeTable::matching_rows` returns a predicate's live rows file by file with their positions
+  and delete files (`MatchedRows`), the read half of a keyed write decided row by row.
+- `PostgresSingleCatalogMetadataWriter::data_path` reads a lake's data path as set or not, and a
+  commit to a single-catalog PostgreSQL lake needs only row privileges.
 
 ### Deprecated
 

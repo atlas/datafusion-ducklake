@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MetadataProvider::get_table_head` (the latest snapshot that changed a table) and
   `find_snapshot_committed_with` (a snapshot by its exact commit metadata, after a snapshot), on
   the PostgreSQL provider.
+- `DuckLakeWriteTransaction` joins successive staging calls for one table into one stage, so a
+  table's rows and deletes can be staged a chunk at a time and committed as one snapshot.
 
 ### Deprecated
 

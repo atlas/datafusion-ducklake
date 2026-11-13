@@ -193,7 +193,7 @@ pub use error::{DuckLakeError, TypeChangeOperation, TypeChangeWriteMode};
 pub use metadata_provider::{
     ColumnTag, ConsistentRead, DuckLakeFileData, DuckLakeInlinedFileDeleteForFlush,
     DuckLakeInlinedFlushData, DuckLakeTableFile, DuckLakeTag, MetadataProvider, ObjectTag,
-    SnapshotChangeMetadata, SnapshotKept, TableRowChange, TagObjectType, TagTarget,
+    RowsRemoved, SnapshotChangeMetadata, SnapshotKept, TableRowChange, TagObjectType, TagTarget,
 };
 pub use partition::{PartitionSpec, PartitionSpecColumn, PartitionTransform};
 pub use partition_counts::{PartitionCountUnknown, PartitionRowCount};

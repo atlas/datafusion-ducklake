@@ -85,6 +85,7 @@ The codebase follows a layered architecture with clear separation of concerns:
    - `change_detection.rs`: whether a table's rows changed between snapshots (the `changes_made`
      ledger, falling back to the change feed for flush and compaction snapshots)
    - `fork.rs`: fork a table into another catalog of a multi-catalog PostgreSQL store
+   - `table_change_keys.rs`: `DuckLakeTable::changed_keys`, the key values one snapshot wrote or removed, in key order after a key and as far as a limit reaches, within a budget of work
    - physical row positions (used by rowid and delete filtering) come from the parquet
      reader's `row_number` virtual column — see `row_id.rs::positional_table_schema` and
      `docs/physical-row-positions.md`
@@ -309,7 +310,7 @@ Representative groups:
 - **Writes**: `write_tests.rs`, `sql_write_tests.rs`, `concurrent_write_tests.rs`, `insert_partitioning_tests.rs`, `postgres_single_catalog_write_tests.rs`
 - **Backends**: `sqlite_metadata_provider_test.rs`, `postgres_metadata_provider_test.rs`, `mysql_metadata_provider_test.rs`, `hybrid_asyncdb.rs`
 - **Multicatalog**: `multicatalog_provider_tests.rs`, `multicatalog_postgres_tests.rs`, `multicatalog_hardening_tests.rs`
-- **Capabilities**: `information_schema_test.rs`, `catalog_read_memo_tests.rs`, `row_id_tests.rs`, `rowid_physical_position_tests.rs`, `renamed_columns_tests.rs`, `table_changes_tests.rs`, `encryption_tests.rs`, `maintenance_sqlite_tests.rs`
+- **Capabilities**: `information_schema_test.rs`, `catalog_read_memo_tests.rs`, `row_id_tests.rs`, `rowid_physical_position_tests.rs`, `renamed_columns_tests.rs`, `table_changes_tests.rs`, `postgres_change_keys_tests.rs`, `encryption_tests.rs`, `maintenance_sqlite_tests.rs`
 - **Concurrency & object store**: `concurrent_tests.rs`, `object_store_integration_test.rs`
 - **SQL logic tests**: `sqllogictest_runner.rs` driving `tests/sqllogictests/`
 - **Test data generation**: helpers in `tests/it/common/mod.rs` — each test builds its own

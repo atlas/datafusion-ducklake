@@ -1,11 +1,13 @@
 #![cfg(feature = "write-postgres")]
 //! The keys one snapshot changed in a table ([`DuckLakeTable::changed_keys`]), on the
 //! single-catalog Postgres writer: in key order after a key, as far as a limit reaches,
-//! within a budget of key values read.
+//! within a budget of work.
 
 use std::sync::Arc;
 
-use arrow::array::{Int64Array, RecordBatch, StringArray};
+use arrow::array::{
+    ArrayRef, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{CatalogProvider, TableProvider};
 use datafusion::common::ScalarValue;
@@ -17,13 +19,17 @@ use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 
-use datafusion_ducklake::metadata_writer::{MetadataWriter, WriteMode};
+use datafusion_ducklake::metadata_writer::{DeleteFileEntry, MetadataWriter, WriteMode};
 use datafusion_ducklake::{
     DuckLakeCatalog, DuckLakeError, DuckLakeTable, DuckLakeTableWriter, DuckLakeWriteOptions,
-    LakePool, MetadataProvider, PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter,
+    LakePool, MergeOptions, MetadataProvider, PostgresMetadataProvider,
+    PostgresSingleCatalogMetadataWriter,
 };
 
 const LAKE: &str = "lake";
+
+/// A budget no test here reaches.
+const ROOMY: u64 = 1_000_000;
 
 async fn database() -> anyhow::Result<(PgPool, ContainerAsync<Postgres>)> {
     let container = Postgres::default().start().await?;
@@ -36,8 +42,8 @@ async fn database() -> anyhow::Result<(PgPool, ContainerAsync<Postgres>)> {
     Ok((pool, container))
 }
 
-/// The writer for the lake in [`LAKE`], its data under `data`, inlining no rows.
-async fn writer(pool: &PgPool, data: &TempDir) -> Arc<PostgresSingleCatalogMetadataWriter> {
+/// The writer for the lake in [`LAKE`], its data under `data`.
+async fn lake_writer(pool: &PgPool, data: &TempDir) -> Arc<PostgresSingleCatalogMetadataWriter> {
     let writer =
         PostgresSingleCatalogMetadataWriter::from_lake(LakePool::in_schema(pool.clone(), LAKE))
             .await
@@ -47,13 +53,25 @@ async fn writer(pool: &PgPool, data: &TempDir) -> Arc<PostgresSingleCatalogMetad
         writer.initialize_schema().unwrap();
         writer.set_data_path(&path).unwrap();
         writer
-            .set_global_setting("data_inlining_row_limit", "0")
-            .unwrap();
-        writer
     })
     .await
     .unwrap();
     Arc::new(writer)
+}
+
+/// The writer for the lake in [`LAKE`], inlining no rows from here on.
+async fn writer(pool: &PgPool, data: &TempDir) -> Arc<PostgresSingleCatalogMetadataWriter> {
+    let writer = lake_writer(pool, data).await;
+    set(&writer, "data_inlining_row_limit", "0").await;
+    writer
+}
+
+/// Sets the lake's global setting `key` to `value`.
+async fn set(writer: &Arc<PostgresSingleCatalogMetadataWriter>, key: &str, value: &str) {
+    let (writer, key, value) = (writer.clone(), key.to_string(), value.to_string());
+    tokio::task::spawn_blocking(move || writer.set_global_setting(&key, &value).unwrap())
+        .await
+        .unwrap();
 }
 
 fn provider(pool: &PgPool) -> PostgresMetadataProvider {
@@ -102,6 +120,18 @@ async fn append(pool: &PgPool, data: &TempDir, ids: &[i64]) -> i64 {
     session.finish().await.unwrap().snapshot_id
 }
 
+/// Writes `main.<table>` as `key` holding `values`, as one snapshot; returns it.
+async fn write_table(pool: &PgPool, data: &TempDir, table: &str, values: ArrayRef) -> i64 {
+    let field = Field::new("key", values.data_type().clone(), true);
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![values]).unwrap();
+    DuckLakeTableWriter::new(writer(pool, data).await, Arc::new(LocalFileSystem::new()))
+        .unwrap()
+        .write_table("main", table, &[batch])
+        .await
+        .unwrap()
+        .snapshot_id
+}
+
 /// The number of data files snapshot `snapshot` added.
 async fn files_added(pool: &PgPool, snapshot: i64) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM lake.ducklake_data_file WHERE begin_snapshot = $1")
@@ -111,7 +141,7 @@ async fn files_added(pool: &PgPool, snapshot: i64) -> i64 {
         .unwrap()
 }
 
-/// A session that can write the lake as `lake`.
+/// A session that can write the lake as `lake`, inlining no rows.
 async fn session(pool: &PgPool, data: &TempDir) -> (SessionContext, Arc<DuckLakeCatalog>) {
     let catalog = Arc::new(
         DuckLakeCatalog::with_writer(Arc::new(provider(pool)), writer(pool, data).await).unwrap(),
@@ -125,8 +155,8 @@ async fn run(ctx: &SessionContext, sql: &str) {
     ctx.sql(sql).await.unwrap().collect().await.unwrap();
 }
 
-/// `main.t` read at `snapshot`.
-async fn table_at(pool: &PgPool, snapshot: i64) -> Arc<dyn TableProvider> {
+/// `main.<table>` read at `snapshot`.
+async fn table_at(pool: &PgPool, snapshot: i64, table: &str) -> Arc<dyn TableProvider> {
     let provider: Arc<dyn MetadataProvider> = Arc::new(provider(pool));
     let catalog = tokio::task::spawn_blocking(move || {
         DuckLakeCatalog::with_snapshot(provider, snapshot).unwrap()
@@ -136,25 +166,33 @@ async fn table_at(pool: &PgPool, snapshot: i64) -> Arc<dyn TableProvider> {
     catalog
         .schema("main")
         .unwrap()
-        .table("t")
+        .table(table)
         .await
         .unwrap()
         .unwrap()
 }
 
-/// The ids `snapshot` changed after `after`, each with whether it wrote the row.
-async fn changed_ids(
+/// What a snapshot did to a key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Did {
+    Wrote,
+    Removed,
+    Both,
+}
+
+/// The values of `column` that `table`'s snapshot changed after `after`.
+async fn keys_of(
     table: &Arc<dyn TableProvider>,
-    after: Option<i64>,
+    column: &str,
+    after: Option<ScalarValue>,
     limit: usize,
     budget: u64,
-) -> Result<Vec<(i64, bool)>, DuckLakeError> {
+) -> Result<Vec<(ScalarValue, Did)>, DuckLakeError> {
     let table = table.downcast_ref::<DuckLakeTable>().unwrap();
-    let after = after.map(|id| ScalarValue::Int64(Some(id)));
     let keys = table
         .changed_keys(
             &SessionContext::new().state(),
-            "id",
+            column,
             after.as_ref(),
             limit,
             budget,
@@ -162,25 +200,50 @@ async fn changed_ids(
         .await?;
     Ok(keys
         .into_iter()
-        .map(|key| match key.key {
-            ScalarValue::Int64(Some(id)) => (id, key.written),
-            other => panic!("an id read as {other:?}"),
+        .map(|key| {
+            let did = match (key.written, key.removed) {
+                (true, true) => Did::Both,
+                (true, false) => Did::Wrote,
+                (false, true) => Did::Removed,
+                (false, false) => panic!("{key:?} names no change"),
+            };
+            (key.key, did)
         })
         .collect())
 }
 
+/// The ids of `main.t` that `snapshot` changed after `after`.
 async fn changed(
     pool: &PgPool,
     snapshot: i64,
     after: Option<i64>,
     limit: usize,
     budget: u64,
-) -> Result<Vec<(i64, bool)>, DuckLakeError> {
-    changed_ids(&table_at(pool, snapshot).await, after, limit, budget).await
+) -> Result<Vec<(i64, Did)>, DuckLakeError> {
+    let table = table_at(pool, snapshot, "t").await;
+    let keys = keys_of(
+        &table,
+        "id",
+        after.map(|id| ScalarValue::Int64(Some(id))),
+        limit,
+        budget,
+    )
+    .await?;
+    Ok(keys
+        .into_iter()
+        .map(|(key, did)| match key {
+            ScalarValue::Int64(Some(id)) => (id, did),
+            other => panic!("an id read as {other:?}"),
+        })
+        .collect())
 }
 
-fn written(ids: impl IntoIterator<Item = i64>) -> Vec<(i64, bool)> {
-    ids.into_iter().map(|id| (id, true)).collect()
+fn wrote(ids: impl IntoIterator<Item = i64>) -> Vec<(i64, Did)> {
+    ids.into_iter().map(|id| (id, Did::Wrote)).collect()
+}
+
+fn removed(ids: impl IntoIterator<Item = i64>) -> Vec<(i64, Did)> {
+    ids.into_iter().map(|id| (id, Did::Removed)).collect()
 }
 
 /// Files written in key order read only the pages around the keys asked for: a budget
@@ -195,19 +258,43 @@ async fn keys_after_a_key_come_in_order_across_sorted_files() {
 
     assert_eq!(
         changed(&pool, snapshot, Some(1000), 5, 400).await.unwrap(),
-        written(1001..=1005)
+        wrote(1001..=1005)
     );
     assert_eq!(
         changed(&pool, snapshot, None, 3, 400).await.unwrap(),
-        written(1..=3)
+        wrote(1..=3)
     );
     assert_eq!(
         changed(&pool, snapshot, Some(2998), 5, 400).await.unwrap(),
-        written(2999..=3000)
+        wrote(2999..=3000)
     );
     assert_eq!(
         changed(&pool, snapshot, Some(3000), 5, 400).await.unwrap(),
-        Vec::<(i64, bool)>::new()
+        Vec::<(i64, Did)>::new()
+    );
+    assert_eq!(
+        changed(&pool, snapshot, None, 0, 0).await.unwrap(),
+        Vec::<(i64, Did)>::new()
+    );
+}
+
+/// Without the catalog's bounds every file is opened, and the result is the same.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn files_without_column_stats_are_read_alike() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let snapshot = append(&pool, &data, &(1..=3000).collect::<Vec<_>>()).await;
+    sqlx::query("DELETE FROM lake.ducklake_file_column_stats")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        changed(&pool, snapshot, Some(1000), 5, ROOMY)
+            .await
+            .unwrap(),
+        wrote(1001..=1005)
     );
 }
 
@@ -224,14 +311,14 @@ async fn keys_after_a_key_come_in_order_across_unsorted_overlapping_files() {
     assert!(files_added(&pool, snapshot).await > 1);
 
     assert_eq!(
-        changed(&pool, snapshot, Some(1000), 5, 10_000)
+        changed(&pool, snapshot, Some(1000), 5, ROOMY)
             .await
             .unwrap(),
-        written(1001..=1005)
+        wrote(1001..=1005)
     );
     assert_eq!(
-        changed(&pool, snapshot, None, 5000, 10_000).await.unwrap(),
-        written(1..=3000)
+        changed(&pool, snapshot, None, 5000, ROOMY).await.unwrap(),
+        wrote(1..=3000)
     );
 }
 
@@ -256,9 +343,9 @@ async fn a_read_past_its_budget_is_refused() {
     );
 }
 
-/// An update is a removal and a write of its key; a delete into a data file that has a
-/// delete file already is read from the file that rewrites it, and the earlier delete
-/// still reads as it did.
+/// An update is one key both removed and written, so a limit cannot split it; a delete
+/// into a data file that has a delete file already is read from the file that rewrites
+/// it, and the earlier delete still reads as it did.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn an_update_is_a_removal_and_a_write_of_its_key() {
@@ -275,26 +362,114 @@ async fn an_update_is_a_removal_and_a_write_of_its_key() {
     let deleted_again = head(&pool).await;
 
     assert_eq!(
-        changed(&pool, updated, None, 10, 100).await.unwrap(),
-        [(2, false), (2, true)]
+        changed(&pool, updated, None, 10, ROOMY).await.unwrap(),
+        [(2, Did::Both)]
     );
     assert_eq!(
-        changed(&pool, updated, Some(1), 1, 100).await.unwrap(),
-        [(2, false)]
+        changed(&pool, updated, Some(1), 1, ROOMY).await.unwrap(),
+        [(2, Did::Both)]
     );
     assert_eq!(
-        changed(&pool, deleted, None, 10, 100).await.unwrap(),
-        [(3, false)]
+        changed(&pool, updated, Some(2), 1, ROOMY).await.unwrap(),
+        Vec::<(i64, Did)>::new()
     );
     assert_eq!(
-        changed(&pool, deleted_again, None, 10, 100).await.unwrap(),
-        [(4, false)]
+        changed(&pool, deleted, None, 10, ROOMY).await.unwrap(),
+        removed([3])
+    );
+    assert_eq!(
+        changed(&pool, deleted_again, None, 10, ROOMY)
+            .await
+            .unwrap(),
+        removed([4])
     );
 }
 
-/// Rows inserted and deleted while inlined, and file rows whose deletion is kept inlined,
-/// are read from the catalog; a flush of them changes no key, and the snapshots that made
-/// them read the same from where it moved them.
+/// A delete of every row lists those the file still held, not those deleted before.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_file_emptied_at_the_snapshot_lists_only_the_rows_it_still_held() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    append(&pool, &data, &[1, 2, 3, 4]).await;
+    let (ctx, _catalog) = session(&pool, &data).await;
+
+    run(&ctx, "DELETE FROM lake.main.t WHERE id = 3").await;
+    let deleted = head(&pool).await;
+    run(&ctx, "DELETE FROM lake.main.t").await;
+    let emptied = head(&pool).await;
+
+    assert_eq!(
+        changed(&pool, deleted, None, 10, ROOMY).await.unwrap(),
+        removed([3])
+    );
+    assert_eq!(
+        changed(&pool, emptied, None, 10, ROOMY).await.unwrap(),
+        removed([1, 2, 4])
+    );
+}
+
+/// A delete file that records no deletion's snapshot, as a keyed write commits it, holds
+/// every position deleted through it: its own are those the one before it lacks.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_delete_file_without_snapshots_is_read_against_the_one_before_it() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    append(&pool, &data, &[1, 2, 3, 4]).await;
+    let (data_file_id, path): (i64, String) = sqlx::query_as(
+        "SELECT data_file_id, path FROM lake.ducklake_data_file WHERE end_snapshot IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let delete = async |positions: &[i64]| -> i64 {
+        let previous: Option<i64> = sqlx::query_scalar(
+            "SELECT delete_file_id FROM lake.ducklake_delete_file WHERE end_snapshot IS NULL",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let tables =
+            DuckLakeTableWriter::new(writer(&pool, &data).await, Arc::new(LocalFileSystem::new()))
+                .unwrap();
+        let delete = tables
+            .write_delete_file("main", "t", &path, positions)
+            .await
+            .unwrap();
+        let mut transaction = tables.transaction();
+        transaction
+            .stage_deletes(
+                "main",
+                "t",
+                &schema(),
+                &[DeleteFileEntry {
+                    data_file_id,
+                    expected_prev_delete_file: previous,
+                    delete,
+                }],
+                &[],
+            )
+            .unwrap();
+        transaction.commit().await.unwrap();
+        head(&pool).await
+    };
+    let first = delete(&[0]).await;
+    let second = delete(&[0, 1]).await;
+
+    assert_eq!(
+        changed(&pool, first, None, 10, ROOMY).await.unwrap(),
+        removed([1])
+    );
+    assert_eq!(
+        changed(&pool, second, None, 10, ROOMY).await.unwrap(),
+        removed([2])
+    );
+}
+
+/// Rows inserted, updated and deleted while inlined, and file rows whose deletion is kept
+/// inlined, are read from the catalog; a flush of them changes no key, and the snapshots
+/// that made them read the same from where it moved them.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
@@ -302,23 +477,23 @@ async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
     let data = TempDir::new().unwrap();
     append(&pool, &data, &[1, 2, 3, 4]).await;
     let (ctx, catalog) = session(&pool, &data).await;
-    let writer = writer(&pool, &data).await;
-    tokio::task::spawn_blocking(move || {
-        writer
-            .set_global_setting("data_inlining_row_limit", "10")
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    set(
+        &lake_writer(&pool, &data).await,
+        "data_inlining_row_limit",
+        "10",
+    )
+    .await;
 
     run(
         &ctx,
-        "INSERT INTO lake.main.t VALUES (8, 'eight'), (7, 'seven')",
+        "INSERT INTO lake.main.t VALUES (8, 'eight'), (7, 'seven'), (9, 'nine')",
     )
     .await;
     let inserted = head(&pool).await;
     run(&ctx, "DELETE FROM lake.main.t WHERE id IN (2, 7)").await;
     let deleted = head(&pool).await;
+    run(&ctx, "UPDATE lake.main.t SET name = 'NINE' WHERE id = 9").await;
+    let updated = head(&pool).await;
     let delete_files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lake.ducklake_delete_file")
         .fetch_one(&pool)
         .await
@@ -330,13 +505,17 @@ async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
         "the rows are inlined"
     );
 
+    let read = async || {
+        (
+            changed(&pool, inserted, None, 10, ROOMY).await.unwrap(),
+            changed(&pool, deleted, None, 10, ROOMY).await.unwrap(),
+            changed(&pool, updated, None, 10, ROOMY).await.unwrap(),
+        )
+    };
+    let inlined = read().await;
     assert_eq!(
-        changed(&pool, inserted, None, 10, 100).await.unwrap(),
-        written([7, 8])
-    );
-    assert_eq!(
-        changed(&pool, deleted, None, 10, 100).await.unwrap(),
-        [(2, false), (7, false)]
+        inlined,
+        (wrote([7, 8, 9]), removed([2, 7]), vec![(9, Did::Both)])
     );
 
     catalog
@@ -344,18 +523,221 @@ async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
         .await
         .unwrap();
     let flushed = head(&pool).await;
-    assert!(flushed > deleted);
+    assert!(flushed > updated);
     assert_eq!(
-        changed(&pool, flushed, None, 10, 100).await.unwrap(),
-        Vec::<(i64, bool)>::new()
+        changed(&pool, flushed, None, 10, ROOMY).await.unwrap(),
+        Vec::<(i64, Did)>::new()
+    );
+    assert_eq!(read().await, inlined);
+}
+
+/// A flushed file holds the rows of several snapshots; reading one of them decodes only
+/// the row groups whose embedded snapshots can hold it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_flushed_file_is_read_only_where_it_holds_the_snapshot() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    append(&pool, &data, &[100_000]).await;
+    let (ctx, catalog) = session(&pool, &data).await;
+    let lake = lake_writer(&pool, &data).await;
+    set(&lake, "data_inlining_row_limit", "1000").await;
+    set(&lake, "parquet_row_group_size", "64").await;
+
+    let values = (1..=600)
+        .map(|id| format!("({id}, 'row {id}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(&ctx, &format!("INSERT INTO lake.main.t VALUES {values}")).await;
+    let first = head(&pool).await;
+    run(
+        &ctx,
+        "INSERT INTO lake.main.t VALUES (601, 'a'), (602, 'b'), (603, 'c')",
+    )
+    .await;
+    let second = head(&pool).await;
+    catalog
+        .flush_inlined_data(&ctx.state(), None, None)
+        .await
+        .unwrap();
+    let flushed = head(&pool).await;
+    let spanning: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM lake.ducklake_data_file
+         WHERE begin_snapshot = $1 AND partial_max = $2",
+    )
+    .bind(first)
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(spanning, 1, "one flushed file spans both snapshots");
+
+    assert_eq!(
+        changed(&pool, second, None, 10, 150).await.unwrap(),
+        wrote(601..=603)
     );
     assert_eq!(
-        changed(&pool, inserted, None, 10, 100).await.unwrap(),
-        written([7, 8])
+        changed(&pool, first, None, 1000, ROOMY).await.unwrap(),
+        wrote(1..=600)
     );
     assert_eq!(
-        changed(&pool, deleted, None, 10, 100).await.unwrap(),
-        [(2, false), (7, false)]
+        changed(&pool, flushed, None, 10, ROOMY).await.unwrap(),
+        Vec::<(i64, Did)>::new()
+    );
+}
+
+/// A merge of files lists nothing, and the snapshots that wrote them read the same from
+/// the file it wrote.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_merge_lists_nothing_and_earlier_snapshots_read_alike() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let first = append(&pool, &data, &[1, 2]).await;
+    let second = append(&pool, &data, &[3, 4]).await;
+    let (ctx, catalog) = session(&pool, &data).await;
+    let table = catalog
+        .schema("main")
+        .unwrap()
+        .table("t")
+        .await
+        .unwrap()
+        .unwrap();
+    let merged = table
+        .downcast_ref::<DuckLakeTable>()
+        .unwrap()
+        .merge_adjacent_files(&ctx.state(), MergeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(merged.files_processed, 2);
+    let merge = head(&pool).await;
+
+    assert_eq!(
+        changed(&pool, merge, None, 10, ROOMY).await.unwrap(),
+        Vec::<(i64, Did)>::new()
+    );
+    assert_eq!(
+        changed(&pool, first, None, 10, ROOMY).await.unwrap(),
+        wrote([1, 2])
+    );
+    assert_eq!(
+        changed(&pool, second, None, 10, ROOMY).await.unwrap(),
+        wrote([3, 4])
+    );
+}
+
+/// Strings are ordered by their UTF-8 bytes, UUIDs by their bytes unsigned, and rows
+/// whose key is null are not listed.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn string_and_uuid_keys_come_in_byte_order_and_null_keys_are_left_out() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let strings = write_table(
+        &pool,
+        &data,
+        "s",
+        Arc::new(StringArray::from(vec![
+            Some("b"),
+            Some("é"),
+            None,
+            Some("a"),
+            Some("日本"),
+            Some("z"),
+        ])),
+    )
+    .await;
+    let uuid = |first: u8| {
+        let mut bytes = [first; 16];
+        bytes[15] = 1;
+        bytes.to_vec()
+    };
+    let uuids = write_table(
+        &pool,
+        &data,
+        "u",
+        Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(uuid(0x80)), Some(uuid(0x00)), None, Some(uuid(0x7f))].into_iter(),
+                16,
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+
+    let string = |value: &str| ScalarValue::Utf8(Some(value.to_string()));
+    let strings_table = table_at(&pool, strings, "s").await;
+    assert_eq!(
+        keys_of(&strings_table, "key", Some(string("b")), 2, ROOMY)
+            .await
+            .unwrap(),
+        [(string("z"), Did::Wrote), (string("é"), Did::Wrote)]
+    );
+    assert_eq!(
+        keys_of(&strings_table, "key", Some(string("é")), 10, ROOMY)
+            .await
+            .unwrap(),
+        [(string("日本"), Did::Wrote)]
+    );
+    assert_eq!(
+        keys_of(&strings_table, "key", None, 10, ROOMY)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+
+    let key = |first: u8| ScalarValue::FixedSizeBinary(16, Some(uuid(first)));
+    let uuids_table = table_at(&pool, uuids, "u").await;
+    assert_eq!(
+        keys_of(&uuids_table, "key", None, 10, ROOMY).await.unwrap(),
+        [(key(0x00), Did::Wrote), (key(0x7f), Did::Wrote), (key(0x80), Did::Wrote)]
+    );
+    assert_eq!(
+        keys_of(&uuids_table, "key", Some(key(0x7f)), 10, ROOMY)
+            .await
+            .unwrap(),
+        [(key(0x80), Did::Wrote)]
+    );
+}
+
+/// A key whose bounds do not keep its order is refused, and so is a null to read after.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_float_key_and_a_null_after_are_refused() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let floats = write_table(
+        &pool,
+        &data,
+        "f",
+        Arc::new(Float64Array::from(vec![-0.0, 0.0, 1.5])),
+    )
+    .await;
+    let refused = keys_of(&table_at(&pool, floats, "f").await, "key", None, 10, ROOMY).await;
+    assert!(
+        matches!(refused, Err(DuckLakeError::Unsupported(_))),
+        "{refused:?}"
+    );
+
+    let ids = append(&pool, &data, &[1, 2]).await;
+    let refused = keys_of(
+        &table_at(&pool, ids, "t").await,
+        "id",
+        Some(ScalarValue::Int64(None)),
+        10,
+        ROOMY,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(DuckLakeError::InvalidConfig(_))),
+        "{refused:?}"
+    );
+    let missing = keys_of(&table_at(&pool, ids, "t").await, "nothing", None, 10, ROOMY).await;
+    assert!(
+        matches!(missing, Err(DuckLakeError::InvalidConfig(_))),
+        "{missing:?}"
     );
 }
 
@@ -367,14 +749,14 @@ async fn an_expired_snapshot_is_refused() {
     let data = TempDir::new().unwrap();
     let snapshot = append(&pool, &data, &[1, 2]).await;
     append(&pool, &data, &[3]).await;
-    let table = table_at(&pool, snapshot).await;
+    let table = table_at(&pool, snapshot, "t").await;
     sqlx::query("DELETE FROM lake.ducklake_snapshot WHERE snapshot_id = $1")
         .bind(snapshot)
         .execute(&pool)
         .await
         .unwrap();
 
-    let refused = changed_ids(&table, None, 10, 100).await;
+    let refused = keys_of(&table, "id", None, 10, ROOMY).await;
     assert!(
         matches!(refused, Err(DuckLakeError::InvalidSnapshot(_))),
         "{refused:?}"

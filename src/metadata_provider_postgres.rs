@@ -1756,13 +1756,9 @@ impl MetadataProvider for PostgresMetadataProvider {
                 }
             }
             tx.commit().await?;
-            // A snapshot that named the table's rows but changed none, a flush, is left out.
             if newest {
                 changes.reverse();
             }
-            changes.retain(|change| {
-                change.inserted || change.removed != crate::metadata_provider::RowsRemoved::No
-            });
             Ok(changes)
         })
     }

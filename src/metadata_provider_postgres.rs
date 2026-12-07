@@ -2824,8 +2824,14 @@ impl MetadataProvider for PostgresMetadataProvider {
         table_id: i64,
         after: Option<i64>,
         through: Option<i64>,
-        limit: Option<usize>,
+        limit: Option<crate::metadata_provider::RowChangeLimit>,
     ) -> Result<Vec<crate::metadata_provider::TableRowChange>> {
+        use crate::metadata_provider::RowChangeLimit;
+        let (limit, newest) = match limit {
+            Some(RowChangeLimit::Newest(limit)) => (Some(limit), true),
+            Some(RowChangeLimit::Oldest(limit)) => (Some(limit), false),
+            None => (None, false),
+        };
         let limit = limit.map(i64::try_from).transpose().map_err(|error| {
             crate::DuckLakeError::InvalidConfig(format!("a limit past i64: {error}"))
         })?;
@@ -2844,7 +2850,12 @@ impl MetadataProvider for PostgresMetadataProvider {
             // file, or a data file it ended. The time is read as microseconds since the epoch,
             // which a `TIMESTAMP` the writer stores in UTC and a `TIMESTAMPTZ` both give,
             // whatever the session's `DateStyle` or time zone.
-            let rows = sqlx::query(
+            let order = if newest {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            let rows = sqlx::query(AssertSqlSafe(format!(
                 "WITH entries AS (
                     SELECT snapshot_id,
                            regexp_split_to_array(
@@ -2892,10 +2903,10 @@ impl MetadataProvider for PostgresMetadataProvider {
                      LIMIT 1
                  ) AS snapshot ON TRUE
                  WHERE named.inserted OR named.inlined_deleted OR named.deleted
-                 -- Newest first from `through`, as far as the limit reaches.
-                 ORDER BY named.snapshot_id DESC
-                 LIMIT $4",
-            )
+                 -- From the end the limit counts from, as far as it reaches.
+                 ORDER BY named.snapshot_id {order}
+                 LIMIT $4"
+            )))
             .bind(table_id)
             .bind(after.unwrap_or(-1))
             .bind(through)
@@ -2967,7 +2978,9 @@ impl MetadataProvider for PostgresMetadataProvider {
             }
             tx.commit().await?;
             // A snapshot that named the table's rows but changed none, a flush, is left out.
-            changes.reverse();
+            if newest {
+                changes.reverse();
+            }
             changes.retain(|change| {
                 change.inserted || change.removed != crate::metadata_provider::RowsRemoved::No
             });

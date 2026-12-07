@@ -87,6 +87,7 @@ mod snapshot_consistency;
 pub mod snapshot_filter;
 pub mod sort;
 pub mod table;
+pub mod table_change_keys;
 pub mod table_changes;
 pub mod table_deletions;
 pub mod table_functions;
@@ -191,10 +192,10 @@ pub use catalog_version::DuckLakeFormat;
 pub use delete_memo::DuckLakeReadOptions;
 pub use error::{DuckLakeError, TypeChangeOperation, TypeChangeWriteMode};
 pub use metadata_provider::{
-    ColumnTag, ConsistentRead, DuckLakeFileData, DuckLakeInlinedFileDeleteForFlush,
-    DuckLakeInlinedFlushData, DuckLakeTableFile, DuckLakeTag, MetadataProvider, ObjectTag,
-    RowChangeLimit, RowsRemoved, SnapshotChangeMetadata, SnapshotKept, TableRowChange,
-    TagObjectType, TagTarget,
+    ChangedDataFile, ChangedDeleteFile, ColumnTag, ConsistentRead, DuckLakeFileData,
+    DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData, DuckLakeTableFile, DuckLakeTag,
+    MetadataProvider, ObjectTag, RemovedRows, RowChangeLimit, RowsRemoved, SnapshotChangeMetadata,
+    SnapshotKept, SnapshotRowChanges, TableRowChange, TagObjectType, TagTarget,
 };
 pub use partition::{PartitionSpec, PartitionSpecColumn, PartitionTransform};
 pub use partition_counts::{PartitionCountUnknown, PartitionRowCount};
@@ -205,6 +206,7 @@ pub use sort::{NullOrder, SortDirection, SortField, SortSpec};
 pub use table::DuckLakeTable;
 #[cfg(feature = "write")]
 pub use table::MatchedRows;
+pub use table_change_keys::ChangedKey;
 pub use table_functions::register_ducklake_functions;
 #[cfg(feature = "write")]
 pub use table_functions::register_ducklake_maintenance_functions;

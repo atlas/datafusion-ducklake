@@ -314,7 +314,7 @@ fn statistic_usize(value: i64, statistic: &str) -> Option<usize> {
 
 /// Decode DuckLake's string representation for min/max statistics into a
 /// scalar whose type exactly matches the Arrow field.
-fn parse_statistic_scalar(
+pub(crate) fn parse_statistic_scalar(
     value: &str,
     column: &DuckLakeTableColumn,
     data_type: &DataType,
@@ -482,7 +482,7 @@ pub(crate) fn apply_initial_default_metadata(
 /// sign-sensitive `total_cmp`, so a negative NaN sorts below every value, and
 /// `contains_nan` does not record the sign: both bounds need the gate. The same
 /// ordering difference shows in query results for `±NaN`, not only in pruning.
-fn float_bound_is_usable(data_type: &DataType, contains_nan: Option<bool>) -> bool {
+pub(crate) fn float_bound_is_usable(data_type: &DataType, contains_nan: Option<bool>) -> bool {
     !matches!(
         data_type,
         DataType::Float16 | DataType::Float32 | DataType::Float64
@@ -6236,6 +6236,11 @@ impl DuckLakeTable {
         &self.table_name
     }
 
+    /// The table's top-level columns, as the catalog describes them.
+    pub(crate) fn columns(&self) -> &[DuckLakeTableColumn] {
+        &self.columns
+    }
+
     pub(crate) fn snapshot_id(&self) -> i64 {
         self.snapshot_id
     }
@@ -6256,14 +6261,12 @@ impl DuckLakeTable {
     }
 
     /// The metadata provider this table reads through.
-    #[cfg(feature = "write")]
     pub(crate) fn provider(&self) -> &Arc<dyn MetadataProvider> {
         &self.provider
     }
 
     /// The table's resolved data directory, which relative file paths resolve
     /// against.
-    #[cfg(feature = "write")]
     pub(crate) fn table_path(&self) -> &str {
         &self.table_path
     }
@@ -6276,7 +6279,6 @@ impl DuckLakeTable {
     }
 
     /// The object store URL for resolving this table's file paths.
-    #[cfg(feature = "write")]
     pub(crate) fn object_store_url(&self) -> &Arc<ObjectStoreUrl> {
         &self.object_store_url
     }

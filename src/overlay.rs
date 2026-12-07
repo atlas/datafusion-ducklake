@@ -178,6 +178,16 @@ impl MetadataProvider for OverlayBaseProvider {
             .list_table_row_changes(table_id, after, through, limit)
     }
 
+    fn snapshot_row_changes(
+        &self,
+        table_id: i64,
+        snapshot_id: i64,
+        column: &DuckLakeTableColumn,
+    ) -> Result<crate::metadata_provider::SnapshotRowChanges> {
+        self.inner
+            .snapshot_row_changes(table_id, snapshot_id, column)
+    }
+
     fn list_schemas(&self, snapshot_id: i64) -> Result<Vec<SchemaMetadata>> {
         self.inner.list_schemas(snapshot_id)
     }

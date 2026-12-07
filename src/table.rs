@@ -384,7 +384,7 @@ pub(crate) fn apply_initial_default_metadata(
 /// engine actually has. The underlying `total_cmp`-vs-DuckDB ordering
 /// difference is inherited from arrow and predates this gate; it is visible in
 /// query *results* for `±NaN` comparisons, not only in pruning.
-pub(crate) fn float_bound_is_usable(data_type: &DataType, contains_nan: Option<bool>) -> bool {
+fn float_bound_is_usable(data_type: &DataType, contains_nan: Option<bool>) -> bool {
     !matches!(
         data_type,
         DataType::Float16 | DataType::Float32 | DataType::Float64

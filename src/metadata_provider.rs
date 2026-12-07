@@ -2234,9 +2234,11 @@ pub struct SnapshotRowChanges {
     pub written: Vec<ChangedDataFile>,
     /// Data files the snapshot removed rows from, each with where its removals are kept.
     pub removed: Vec<RemovedRows>,
-    /// Inlined rows the snapshot wrote, under the column asked for.
+    /// Inlined rows the snapshot wrote, under the column asked for: at most the limit
+    /// asked for and one more.
     pub inlined_written: Vec<DuckLakeInlinedRows>,
-    /// Inlined rows the snapshot deleted or superseded, under the column asked for.
+    /// Inlined rows the snapshot deleted or superseded, under the column asked for: at
+    /// most the limit asked for and one more.
     pub inlined_removed: Vec<DuckLakeInlinedRows>,
 }
 
@@ -2271,14 +2273,16 @@ pub struct RemovedRows {
     /// The delete file of the data file a read just before the snapshot sees: what a
     /// delete file beginning at it without each deletion's snapshot adds to, and what a
     /// retirement leaves out.
-    pub deleted_before: Option<DuckLakeFileData>,
+    pub deleted_before: Option<ChangedDeleteFile>,
     /// Whether the snapshot retired the data file (its `end_snapshot`), removing every row
     /// not deleted before it.
     pub retired: bool,
-    /// Positions of the file's rows whose deletion at the snapshot is kept inlined.
+    /// Positions of the file's rows whose deletion at the snapshot is kept inlined. Across
+    /// every file, at most the limit asked for and one more.
     pub inlined: Vec<i64>,
     /// Positions of a retired file's rows whose deletion before the snapshot is kept
-    /// inlined; empty for a file the snapshot did not retire.
+    /// inlined; empty for a file the snapshot did not retire. Across every file, at most
+    /// the limit asked for and one more.
     pub inlined_before: Vec<i64>,
 }
 
@@ -2288,6 +2292,8 @@ pub struct RemovedRows {
 pub struct ChangedDeleteFile {
     pub file: DuckLakeFileData,
     pub begin_snapshot: i64,
+    /// The positions it holds, as the catalog records them.
+    pub delete_count: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -2513,11 +2519,17 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// A flush whose entry names the deletes it moved lists no file either: it dates the
     /// moved deletions at the snapshots that made them, as it does the rows it writes. A
     /// snapshot without an entry has both sides read.
+    ///
+    /// The rows it reads from the catalog itself are bounded by `limit`: at most `limit`
+    /// and one more inlined rows written, inlined rows removed, inlined deletions of file
+    /// rows at the snapshot and, for files it retired, before it, so a caller that counts
+    /// them can tell there were more than `limit`. The lists of files are whole.
     fn snapshot_row_changes(
         &self,
         _table_id: i64,
         _snapshot_id: i64,
         _column: &DuckLakeTableColumn,
+        _limit: u64,
     ) -> Result<SnapshotRowChanges> {
         Err(DuckLakeError::Unsupported(
             "reading where a snapshot's row changes are kept is not supported by this backend"

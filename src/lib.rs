@@ -172,7 +172,7 @@ pub use catalog::DuckLakeCatalog;
 pub use error::{DuckLakeError, TypeChangeOperation, TypeChangeWriteMode};
 pub use metadata_provider::{
     ColumnTag, DuckLakeFileData, DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData,
-    DuckLakeTableFile, DuckLakeTag, MetadataProvider, ObjectTag, RowsRemoved,
+    DuckLakeTableFile, DuckLakeTag, MetadataProvider, ObjectTag, RowChangeLimit, RowsRemoved,
     SnapshotChangeMetadata, SnapshotKept, TableRowChange, TagObjectType, TagTarget,
 };
 pub use partition::{PartitionSpec, PartitionSpecColumn, PartitionTransform};

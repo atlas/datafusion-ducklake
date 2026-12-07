@@ -533,6 +533,15 @@ pub enum RowsRemoved {
     Unknown,
 }
 
+/// How far [`MetadataProvider::list_table_row_changes`] reads into its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChangeLimit {
+    /// The newest this many, read newest first from the window's end.
+    Newest(usize),
+    /// The oldest this many, read oldest first from the window's start.
+    Oldest(usize),
+}
+
 pub(crate) fn parse_snapshot_timestamp(raw: &str) -> Option<chrono::NaiveDateTime> {
     let mut timestamp = raw.trim();
     for suffix in ["Z", " UTC", "+00:00", "+00"] {
@@ -2390,8 +2399,10 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
 
     /// Every snapshot after `after` (every snapshot when `None`) and at or before `through`
     /// (every later one when `None`) that inserted rows of table `table_id` or may have
-    /// removed some, with when it was committed and which it did: the newest `limit` of them
-    /// when given, read newest first from `through`, and given in snapshot order.
+    /// removed some, with when it was committed and which it did, given in snapshot order:
+    /// every one when `limit` is `None`, else as many as it says, the newest read newest
+    /// first from `through` ([`RowChangeLimit::Newest`]) or the oldest read oldest first
+    /// from `after` ([`RowChangeLimit::Oldest`]).
     ///
     /// Inserts are told by the change ledger (`inserted_into_table`, `inlined_insert`),
     /// which no flush or compaction writes, and so is deleting inlined rows
@@ -2413,7 +2424,7 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
         _table_id: i64,
         _after: Option<i64>,
         _through: Option<i64>,
-        _limit: Option<usize>,
+        _limit: Option<RowChangeLimit>,
     ) -> Result<Vec<TableRowChange>> {
         Err(DuckLakeError::Unsupported(
             "listing a table's row changes is not supported by this backend".to_string(),

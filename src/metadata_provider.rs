@@ -3225,8 +3225,8 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// otherwise, as a flush, whose delete files begin at the snapshots that first deleted
     /// their rows, and a delete that rewrites a data file's delete file leave the same rows,
     /// and one transaction may hold both. [`RowsRemoved::No`] is for a snapshot that names
-    /// no delete of the table. A snapshot that
-    /// inserted nothing and removed nothing is left out, and so is one expired since.
+    /// no delete of the table. A snapshot whose entry names neither is left out, and so is
+    /// one expired since, so fewer than `limit` means the window holds no more.
     ///
     /// It is one read of the catalog's change ledger within the window, and one of the
     /// table's inlined deletions when an entry names deletes that left no file, both in one

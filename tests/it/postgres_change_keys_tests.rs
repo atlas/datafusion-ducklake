@@ -22,8 +22,7 @@ use testcontainers_modules::postgres::Postgres;
 use datafusion_ducklake::metadata_writer::{DeleteFileEntry, MetadataWriter, WriteMode};
 use datafusion_ducklake::{
     DuckLakeCatalog, DuckLakeError, DuckLakeTable, DuckLakeTableWriter, DuckLakeWriteOptions,
-    LakePool, MergeOptions, MetadataProvider, PostgresMetadataProvider,
-    PostgresSingleCatalogMetadataWriter,
+    LakePool, MetadataProvider, PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter,
 };
 
 const LAKE: &str = "lake";
@@ -170,6 +169,84 @@ async fn table_at(pool: &PgPool, snapshot: i64, table: &str) -> Arc<dyn TablePro
         .await
         .unwrap()
         .unwrap()
+}
+
+/// The catalog id of `main.<table>`.
+async fn table_id(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT table_id FROM lake.ducklake_table WHERE table_name = $1 AND end_snapshot IS NULL",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A new snapshot whose ledger entry is `changes`, made by the writer with nothing in it,
+/// for a test to fill in the catalog as a writer that makes such snapshots would.
+async fn snapshot_of(pool: &PgPool, data: &TempDir, changes: &str) -> i64 {
+    let writer = lake_writer(pool, data).await;
+    let snapshot = tokio::task::spawn_blocking(move || writer.create_snapshot().unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO lake.ducklake_snapshot_changes (snapshot_id, changes_made) VALUES ($1, $2)
+         ON CONFLICT (snapshot_id) DO UPDATE SET changes_made = EXCLUDED.changes_made",
+    )
+    .bind(snapshot)
+    .bind(changes)
+    .execute(pool)
+    .await
+    .unwrap();
+    snapshot
+}
+
+/// Inserts `ids` into `main.t` inlined in the catalog, as one snapshot, the way a writer
+/// that inlines inserts lays them out; returns the snapshot. The single-catalog writer
+/// keeps every insert in data files.
+async fn inline(pool: &PgPool, data: &TempDir, ids: impl IntoIterator<Item = i64>) -> i64 {
+    let table = table_id(pool, "t").await;
+    let snapshot = snapshot_of(pool, data, &format!("inlined_insert:{table}")).await;
+    let schema_version: i64 = sqlx::query_scalar(
+        "SELECT schema_version FROM lake.ducklake_snapshot WHERE snapshot_id = $1",
+    )
+    .bind(snapshot)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let next_row_id: i64 =
+        sqlx::query_scalar("SELECT next_row_id FROM lake.ducklake_table_stats WHERE table_id = $1")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let ids = ids.into_iter().collect::<Vec<_>>();
+    let rows = ids
+        .iter()
+        .zip(next_row_id..)
+        .map(|(id, row_id)| {
+            format!("({row_id}, {snapshot}, NULL, {id}, convert_to('row {id}', 'UTF8'))")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let inlined = format!("ducklake_inlined_data_{table}_{schema_version}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE IF NOT EXISTS lake.{inlined} (
+             row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, id BIGINT, name BYTEA);
+         INSERT INTO lake.ducklake_inlined_data_tables (table_id, table_name, schema_version)
+             SELECT {table}, '{inlined}', {schema_version}
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM lake.ducklake_inlined_data_tables WHERE table_name = '{inlined}');
+         INSERT INTO lake.{inlined} VALUES {rows};
+         UPDATE lake.ducklake_table_stats
+             SET next_row_id = next_row_id + {count}, record_count = record_count + {count}
+             WHERE table_id = {table};",
+        count = ids.len(),
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    snapshot
 }
 
 /// What a snapshot did to a key.
@@ -469,7 +546,8 @@ async fn a_delete_file_without_snapshots_is_read_against_the_one_before_it() {
 
 /// Rows inserted, updated and deleted while inlined, and file rows whose deletion is kept
 /// inlined, are read from the catalog; a flush of them changes no key, and the snapshots
-/// that made them read the same from where it moved them.
+/// that made them read the same from where it moved them, the update's deletion from a
+/// delete file that begins at the earlier deletion.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
@@ -484,12 +562,7 @@ async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
     )
     .await;
 
-    run(
-        &ctx,
-        "INSERT INTO lake.main.t VALUES (8, 'eight'), (7, 'seven'), (9, 'nine')",
-    )
-    .await;
-    let inserted = head(&pool).await;
+    let inserted = inline(&pool, &data, [8, 7, 9]).await;
     run(&ctx, "DELETE FROM lake.main.t WHERE id IN (2, 7)").await;
     let deleted = head(&pool).await;
     run(&ctx, "UPDATE lake.main.t SET name = 'NINE' WHERE id = 9").await;
@@ -499,11 +572,6 @@ async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
         .await
         .unwrap();
     assert_eq!(delete_files, 0, "the deletions are kept inlined");
-    assert_eq!(
-        files_added(&pool, inserted).await,
-        0,
-        "the rows are inlined"
-    );
 
     let read = async || {
         (
@@ -524,6 +592,10 @@ async fn inlined_inserts_and_deletions_are_read_and_a_flush_changes_none() {
         .unwrap();
     let flushed = head(&pool).await;
     assert!(flushed > updated);
+    assert!(
+        files_added(&pool, inserted).await > 0,
+        "the flush moved the inlined rows into a file"
+    );
     assert_eq!(
         changed(&pool, flushed, None, 10, ROOMY).await.unwrap(),
         Vec::<(i64, Did)>::new()
@@ -544,18 +616,8 @@ async fn a_flushed_file_is_read_only_where_it_holds_the_snapshot() {
     set(&lake, "data_inlining_row_limit", "1000").await;
     set(&lake, "parquet_row_group_size", "64").await;
 
-    let values = (1..=600)
-        .map(|id| format!("({id}, 'row {id}')"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    run(&ctx, &format!("INSERT INTO lake.main.t VALUES {values}")).await;
-    let first = head(&pool).await;
-    run(
-        &ctx,
-        "INSERT INTO lake.main.t VALUES (601, 'a'), (602, 'b'), (603, 'c')",
-    )
-    .await;
-    let second = head(&pool).await;
+    let first = inline(&pool, &data, 1..=600).await;
+    let second = inline(&pool, &data, 601..=603).await;
     catalog
         .flush_inlined_data(&ctx.state(), None, None)
         .await
@@ -587,7 +649,9 @@ async fn a_flushed_file_is_read_only_where_it_holds_the_snapshot() {
 }
 
 /// A merge of files lists nothing, and the snapshots that wrote them read the same from
-/// the file it wrote.
+/// the file it wrote. The single-catalog writer does not merge, so the merge is laid out
+/// as `merge_adjacent_files` commits one: a file holding each row with its row id and
+/// the snapshot that wrote it, visible from the first of them, in place of the files.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn a_merge_lists_nothing_and_earlier_snapshots_read_alike() {
@@ -595,22 +659,73 @@ async fn a_merge_lists_nothing_and_earlier_snapshots_read_alike() {
     let data = TempDir::new().unwrap();
     let first = append(&pool, &data, &[1, 2]).await;
     let second = append(&pool, &data, &[3, 4]).await;
-    let (ctx, catalog) = session(&pool, &data).await;
-    let table = catalog
-        .schema("main")
-        .unwrap()
-        .table("t")
-        .await
-        .unwrap()
-        .unwrap();
-    let merged = table
-        .downcast_ref::<DuckLakeTable>()
-        .unwrap()
-        .merge_adjacent_files(&ctx.state(), MergeOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(merged.files_processed, 2);
-    let merge = head(&pool).await;
+    let table = table_id(&pool, "t").await;
+    let column_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT column_id FROM lake.ducklake_column
+         WHERE table_id = $1 AND end_snapshot IS NULL ORDER BY column_order",
+    )
+    .bind(table)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let rows = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("rowid", DataType::Int64, false),
+        Field::new("snapshot", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        rows,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringArray::from_iter_values(
+                (1..=4).map(|id| format!("row {id}")),
+            )),
+            Arc::new(Int64Array::from(vec![0, 1, 2, 3])),
+            Arc::new(Int64Array::from(vec![first, first, second, second])),
+        ],
+    )
+    .unwrap();
+    let file =
+        DuckLakeTableWriter::new(writer(&pool, &data).await, Arc::new(LocalFileSystem::new()))
+            .unwrap()
+            .write_compacted_file(
+                "main",
+                "t",
+                &schema(),
+                &column_ids,
+                &column_ids,
+                &[batch],
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+    let merge = snapshot_of(&pool, &data, &format!("merge_adjacent:{table}")).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM lake.ducklake_file_column_stats WHERE table_id = {table};
+         DELETE FROM lake.ducklake_data_file WHERE table_id = {table};"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO lake.ducklake_data_file
+             (table_id, path, path_is_relative, file_size_bytes, footer_size, record_count,
+              row_id_start, begin_snapshot, partial_max)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)",
+    )
+    .bind(table)
+    .bind(&file.path)
+    .bind(file.path_is_relative)
+    .bind(file.file_size_bytes)
+    .bind(file.footer_size)
+    .bind(file.record_count)
+    .bind(first)
+    .bind(second)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     assert_eq!(
         changed(&pool, merge, None, 10, ROOMY).await.unwrap(),
@@ -666,7 +781,7 @@ async fn string_and_uuid_keys_come_in_byte_order_and_null_keys_are_left_out() {
     )
     .await;
 
-    let string = |value: &str| ScalarValue::Utf8(Some(value.to_string()));
+    let string = |value: &str| ScalarValue::Utf8View(Some(value.to_string()));
     let strings_table = table_at(&pool, strings, "s").await;
     assert_eq!(
         keys_of(&strings_table, "key", Some(string("b")), 2, ROOMY)

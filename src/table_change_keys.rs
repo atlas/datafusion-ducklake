@@ -86,6 +86,8 @@ pub const FILE_CHARGE: u64 = 64;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ChangedKey {
+    /// The value, of the column's type in the table's schema: a `varchar` key is a
+    /// [`ScalarValue::Utf8View`].
     pub key: ScalarValue,
     /// Whether the snapshot wrote a row under the key.
     pub written: bool,

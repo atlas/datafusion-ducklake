@@ -232,7 +232,7 @@ fn statistic_usize(value: i64, statistic: &str) -> Option<usize> {
 
 /// Decode DuckLake's string representation for min/max statistics into a
 /// scalar whose type exactly matches the Arrow field.
-fn parse_statistic_scalar(
+pub(crate) fn parse_statistic_scalar(
     value: &str,
     column: &DuckLakeTableColumn,
     data_type: &DataType,
@@ -384,7 +384,7 @@ pub(crate) fn apply_initial_default_metadata(
 /// engine actually has. The underlying `total_cmp`-vs-DuckDB ordering
 /// difference is inherited from arrow and predates this gate; it is visible in
 /// query *results* for `±NaN` comparisons, not only in pruning.
-fn float_bound_is_usable(data_type: &DataType, contains_nan: Option<bool>) -> bool {
+pub(crate) fn float_bound_is_usable(data_type: &DataType, contains_nan: Option<bool>) -> bool {
     !matches!(
         data_type,
         DataType::Float16 | DataType::Float32 | DataType::Float64
@@ -4565,7 +4565,6 @@ impl DuckLakeTable {
     /// Physical (data-column) schema this table reads/writes, without the
     /// synthetic `rowid`. Used by [`DuckLakeUpdateExec`] to author the rewritten
     /// data file.
-    #[cfg(feature = "write")]
     pub(crate) fn physical_schema(&self) -> SchemaRef {
         self.physical_schema.clone()
     }
@@ -4597,6 +4596,11 @@ impl DuckLakeTable {
         &self.table_name
     }
 
+    /// The table's top-level columns, as the catalog describes them.
+    pub(crate) fn columns(&self) -> &[DuckLakeTableColumn] {
+        &self.columns
+    }
+
     pub(crate) fn snapshot_id(&self) -> i64 {
         self.snapshot_id
     }
@@ -4617,14 +4621,12 @@ impl DuckLakeTable {
     }
 
     /// The metadata provider this table reads through.
-    #[cfg(feature = "write")]
     pub(crate) fn provider(&self) -> &Arc<dyn MetadataProvider> {
         &self.provider
     }
 
     /// The table's resolved data directory, which relative file paths resolve
     /// against.
-    #[cfg(feature = "write")]
     pub(crate) fn table_path(&self) -> &str {
         &self.table_path
     }
@@ -4637,7 +4639,6 @@ impl DuckLakeTable {
     }
 
     /// The object store URL for resolving this table's file paths.
-    #[cfg(feature = "write")]
     pub(crate) fn object_store_url(&self) -> &Arc<ObjectStoreUrl> {
         &self.object_store_url
     }

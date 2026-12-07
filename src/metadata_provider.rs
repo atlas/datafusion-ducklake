@@ -2222,6 +2222,74 @@ pub struct DeleteFileChange {
     pub snapshot_id: i64,
 }
 
+/// Where a snapshot's changes to a table's rows are kept, as
+/// [`MetadataProvider::snapshot_row_changes`] lists them for one column: the data files
+/// and inlined rows it wrote, and the data files and inlined rows it removed rows from.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SnapshotRowChanges {
+    /// Data files holding rows the snapshot wrote: those it added, and those whose rows
+    /// span several snapshots, it among them (`begin_snapshot <= s <= partial_max`), which
+    /// record each row's snapshot.
+    pub written: Vec<ChangedDataFile>,
+    /// Data files the snapshot removed rows from, each with where its removals are kept.
+    pub removed: Vec<RemovedRows>,
+    /// Inlined rows the snapshot wrote, under the column asked for.
+    pub inlined_written: Vec<DuckLakeInlinedRows>,
+    /// Inlined rows the snapshot deleted or superseded, under the column asked for.
+    pub inlined_removed: Vec<DuckLakeInlinedRows>,
+}
+
+/// A data file of [`SnapshotRowChanges`], with the catalog's bounds of the column asked
+/// for (`ducklake_file_column_stats`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ChangedDataFile {
+    pub data_file_id: i64,
+    pub file: DuckLakeFileData,
+    pub begin_snapshot: i64,
+    /// Set for a file whose rows span snapshots up to it, each row's embedded in the file.
+    pub partial_max: Option<i64>,
+    /// The column's smallest value in the file, as the catalog writes it.
+    pub min_value: Option<String>,
+    /// The column's largest value in the file, as the catalog writes it.
+    pub max_value: Option<String>,
+    /// Whether the column holds NaN in the file, when the catalog knows.
+    pub contains_nan: Option<bool>,
+}
+
+/// The rows a snapshot removed from one data file, as [`SnapshotRowChanges`] lists where
+/// they are kept.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RemovedRows {
+    pub data_file: ChangedDataFile,
+    /// The delete files of the data file that may record a deletion the snapshot made: one
+    /// that begins at it, and one that records each deletion's snapshot and spans it
+    /// (`begin_snapshot < s <= partial_max`).
+    pub delete_files: Vec<ChangedDeleteFile>,
+    /// The delete file of the data file a read just before the snapshot sees: what a
+    /// delete file beginning at it without each deletion's snapshot adds to, and what a
+    /// retirement leaves out.
+    pub deleted_before: Option<DuckLakeFileData>,
+    /// Whether the snapshot retired the data file (its `end_snapshot`), removing every row
+    /// not deleted before it.
+    pub retired: bool,
+    /// Positions of the file's rows whose deletion at the snapshot is kept inlined.
+    pub inlined: Vec<i64>,
+    /// Positions of a retired file's rows whose deletion before the snapshot is kept
+    /// inlined; empty for a file the snapshot did not retire.
+    pub inlined_before: Vec<i64>,
+}
+
+/// A delete file of [`RemovedRows`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ChangedDeleteFile {
+    pub file: DuckLakeFileData,
+    pub begin_snapshot: i64,
+}
+
 #[derive(Debug)]
 pub(crate) struct MetadataSetting {
     pub key: String,
@@ -2428,6 +2496,32 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<TableRowChange>> {
         Err(DuckLakeError::Unsupported(
             "listing a table's row changes is not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Where snapshot `snapshot_id`'s changes to table `table_id`'s rows are kept, with the
+    /// catalog's bounds of `column` in each data file and the inlined rows under `column`
+    /// alone, all read in one transaction that sees one snapshot of the catalog. A
+    /// snapshot the catalog no longer keeps, or has not reached, is
+    /// [`DuckLakeError::InvalidSnapshot`]: the files only it needed may be gone.
+    ///
+    /// The change ledger says which sides to read. A snapshot whose entry names no insert
+    /// into the table (`inserted_into_table`, `inlined_insert`) wrote none of its rows, and
+    /// one that names no delete from it (`deleted_from_table`, `inlined_delete`) removed
+    /// none, so maintenance that rewrites or merges files (`rewrite_delete`,
+    /// `merge_adjacent`) or flushes inlined rows (`inline_flush`) lists nothing it moved.
+    /// A flush whose entry names the deletes it moved lists no file either: it dates the
+    /// moved deletions at the snapshots that made them, as it does the rows it writes. A
+    /// snapshot without an entry has both sides read.
+    fn snapshot_row_changes(
+        &self,
+        _table_id: i64,
+        _snapshot_id: i64,
+        _column: &DuckLakeTableColumn,
+    ) -> Result<SnapshotRowChanges> {
+        Err(DuckLakeError::Unsupported(
+            "reading where a snapshot's row changes are kept is not supported by this backend"
+                .to_string(),
         ))
     }
 

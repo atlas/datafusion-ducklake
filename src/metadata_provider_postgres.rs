@@ -3123,13 +3123,29 @@ impl MetadataProvider for PostgresMetadataProvider {
             if removed {
                 let mut by_file: std::collections::BTreeMap<i64, RemovedFrom> =
                     std::collections::BTreeMap::new();
+                // Those that begin at it, and those that record each deletion's snapshot
+                // and span it: one with `partial_max`, or one a later flush wrote, which
+                // begins at its earliest deletion and leaves `partial_max` unset, as
+                // official's does.
                 let delete_files = sqlx::query(AssertSqlSafe(format!(
                     "SELECT del.data_file_id, del.path, del.path_is_relative,
                             del.file_size_bytes, del.footer_size, del.encryption_key,
                             del.begin_snapshot, del.delete_count
                      FROM ducklake_delete_file AS del
                      WHERE del.table_id = $1 AND del.begin_snapshot <= $2
-                       AND (del.begin_snapshot = $2 OR {delete_partial_max} >= $2)
+                       AND (del.begin_snapshot = $2
+                            OR {delete_partial_max} >= $2
+                            OR ({delete_partial_max} IS NULL
+                                AND (del.end_snapshot IS NULL OR del.end_snapshot > $2)
+                                AND EXISTS (
+                                    SELECT 1 FROM ducklake_snapshot_changes AS later
+                                    WHERE later.snapshot_id > $2
+                                      AND strpos(later.changes_made, ':' || $1) > 0
+                                      AND 'inline_flush:' || $1 = ANY(regexp_split_to_array(
+                                          later.changes_made,
+                                          ',(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)'
+                                      ))
+                                )))
                      ORDER BY del.data_file_id, del.begin_snapshot"
                 )))
                 .bind(table_id)

@@ -2931,7 +2931,8 @@ pub struct RemovedRows {
     pub data_file: ChangedDataFile,
     /// The delete files of the data file that may record a deletion the snapshot made: one
     /// that begins at it, and one that records each deletion's snapshot and spans it
-    /// (`begin_snapshot < s <= partial_max`).
+    /// (`begin_snapshot < s <= partial_max`, or, for one a flush after it wrote without
+    /// `partial_max`, live at it).
     pub delete_files: Vec<ChangedDeleteFile>,
     /// The delete file of the data file a read just before the snapshot sees: what a
     /// delete file beginning at it without each deletion's snapshot adds to, and what a

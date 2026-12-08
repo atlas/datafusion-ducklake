@@ -1495,6 +1495,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 "commit_multi_table requires one stage per table".to_string(),
             ));
         }
+        crate::metadata_writer::refuse_empty_commit(writes)?;
         // `initialize_schema` creates every catalog table, inlined data's included, so
         // a commit is DML alone and a login that may not create tables can make it.
         block_on(async {

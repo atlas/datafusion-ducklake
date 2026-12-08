@@ -254,6 +254,29 @@ async fn an_expectation_is_checked_when_the_commit_is_made() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_commit_that_writes_no_rows_and_no_tag_is_refused() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data).await;
+    let table = seed(&writer, &pool, "t").await;
+    let before = head(&pool).await;
+
+    let mut transaction = writer.transaction();
+    let expected = TableTags::default().expect(KEY, TagValue::Absent).unwrap();
+    transaction
+        .stage_tags("main", "t", table, expected)
+        .unwrap();
+    let refused = transaction.commit().await.unwrap_err();
+
+    assert!(
+        matches!(refused, DuckLakeError::InvalidConfig(_)),
+        "{refused}"
+    );
+    assert_eq!(head(&pool).await, before, "no snapshot");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn writing_a_tag_again_moves_its_begin_and_absent_ends_it() {
     let (pool, _container) = database().await.unwrap();
     let data = TempDir::new().unwrap();

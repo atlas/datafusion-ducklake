@@ -2585,7 +2585,7 @@ async fn finalize_table_snapshot(
     })
 }
 
-/// The ids of the live table a stage of tags alone names, refused as
+/// The ids of the live table a stage that writes no rows names, refused as
 /// [`TableNotFound`](crate::DuckLakeError::TableNotFound) unless its id is that
 /// of the live table of its name.
 async fn live_named_table(
@@ -2725,15 +2725,15 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             let mut tx = self.pool.begin().await?;
             let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
             let mut had_data = Vec::with_capacity(writes.len());
-            let mut tagged = Vec::with_capacity(writes.len());
+            let mut no_rows = Vec::with_capacity(writes.len());
             for write in writes {
                 check_table_tags(&mut tx, write.table_id, &write.tags.expected).await?;
-                if write.only_tags() {
-                    tagged.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
+                if write.writes_no_rows() {
+                    no_rows.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
                     had_data.push((false, false));
                     continue;
                 }
-                tagged.push(None);
+                no_rows.push(None);
                 // Official checks its conflicts first.
                 check_staged_conflicts(&mut tx, write, Some(snapshot_id)).await?;
                 validate_staged_table(&mut tx, write).await?;
@@ -2765,8 +2765,8 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 had_data.push((files, inline));
             }
             let mut tables = Vec::with_capacity(writes.len());
-            for (write, tagged) in writes.iter().zip(&tagged) {
-                if let Some(ids) = tagged {
+            for (write, no_rows) in writes.iter().zip(&no_rows) {
+                if let Some(ids) = no_rows {
                     tables.push(*ids);
                     continue;
                 }
@@ -2787,14 +2787,14 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     .await?,
                 );
             }
-            let mut tags_alone = false;
+            let mut retagged = false;
             for ((write, ids), (files, inline)) in writes.iter().zip(&tables).zip(had_data) {
                 let mut write = write.clone();
                 write.table_id = ids.table_id;
                 write_table_tags(&mut tx, snapshot_id, write.table_id, &write.tags.written).await?;
-                if write.only_tags() {
+                if write.writes_no_rows() {
                     if !write.tags.written.is_empty() {
-                        tags_alone = true;
+                        retagged = true;
                         record_snapshot_changes(
                             &mut tx,
                             snapshot_id,
@@ -2853,8 +2853,9 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 )
                 .await?;
             }
-            // Tags written alone change the table as a comment does.
-            if tags_alone {
+            // Tags written by a stage without rows change the table as a
+            // comment does.
+            if retagged {
                 bump_schema_version(&mut tx, snapshot_id).await?;
             }
             self.commit_networked(tx).await?;

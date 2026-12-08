@@ -2585,11 +2585,13 @@ impl StagedTableWrite {
         &self.tags
     }
 
-    /// Whether the stage changes nothing but the table's tags: one that
+    /// Whether the stage writes no rows: it names no columns and changes no
+    /// data, deletes or files of the table, which must be live under its name.
+    /// It conditions the commit and may change the table's tags;
     /// [`DuckLakeWriteTransaction::stage_tags`](crate::DuckLakeWriteTransaction::stage_tags)
-    /// made, which alone names no columns.
+    /// stages one.
     #[must_use]
-    pub fn only_tags(&self) -> bool {
+    pub fn writes_no_rows(&self) -> bool {
         self.columns.is_empty()
             && matches!(self.data, StagedTableData::None)
             && self.positional_deletes.is_empty()

@@ -3093,13 +3093,22 @@ impl DuckLakeWriteTransaction<'_> {
         if tags.is_empty() {
             return Ok(());
         }
-        let prepared = PreparedTableWrite {
+        let mut prepared = Self::no_rows_stage(schema_name, table_name, table_id);
+        prepared.write.tags = tags;
+        self.add_stage(prepared).map_err(|(error, _)| error)
+    }
+
+    /// A stage of the live table `table_id`, named `schema_name.table_name`,
+    /// that writes no rows ([`StagedTableWrite::writes_no_rows`]) and holds no
+    /// condition yet.
+    fn no_rows_stage(schema_name: &str, table_name: &str, table_id: i64) -> PreparedTableWrite {
+        PreparedTableWrite {
             write: StagedTableWrite {
                 table_id,
                 schema_name: schema_name.to_string(),
                 table_name: table_name.to_string(),
-                // A stage of tags alone makes no conflict check, and a stage
-                // that joins it keeps its own base.
+                // No base: the stage makes no conflict check, and a stage that
+                // joins it keeps its own base.
                 base_snapshot_id: 0,
                 mode: WriteMode::Append,
                 columns: Vec::new(),
@@ -3113,15 +3122,14 @@ impl DuckLakeWriteTransaction<'_> {
                 rewritten_deletes: Vec::new(),
                 dropped_files: Vec::new(),
                 inlined_flush: false,
-                tags,
+                tags: TableTags::default(),
             },
             object_paths: Vec::new(),
             files_written: 0,
             records_written: 0,
             rewrite_sources: Vec::new(),
             row_mutation: false,
-        };
-        self.add_stage(prepared).map_err(|(error, _)| error)
+        }
     }
 
     /// Every object a stage of this transaction owns.
@@ -3176,15 +3184,15 @@ impl DuckLakeWriteTransaction<'_> {
         if let Err(error) = tags.join(prepared.write.tags.clone()) {
             return refuse(self, error, prepared);
         }
-        // A stage of tags alone joins any stage of its table, and any stage
-        // joins one, keeping its own base and columns.
+        // A stage that writes no rows joins any stage of its table, and any
+        // stage joins one, keeping its own base and columns.
         let staged = &mut self.writes[existing];
         if staged.write.table_id == prepared.write.table_id {
-            if prepared.write.only_tags() {
+            if prepared.write.writes_no_rows() {
                 staged.write.tags = tags;
                 return Ok(());
             }
-            if staged.write.only_tags() {
+            if staged.write.writes_no_rows() {
                 *staged = prepared;
                 staged.write.tags = tags;
                 return Ok(());

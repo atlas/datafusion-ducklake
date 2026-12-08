@@ -2472,12 +2472,115 @@ impl TableTags {
     }
 }
 
-/// Refuses `writes` when a stage checks or writes a tag, for a writer whose
-/// commits do not.
-pub(crate) fn refuse_table_tags(writes: &[StagedTableWrite]) -> Result<()> {
+/// Conditions a whole commit is made under, checked in the catalog transaction
+/// that makes it, beside each stage's own.
+///
+/// Only the single-catalog PostgreSQL writer commits under them; the other
+/// writers refuse them as [`DuckLakeError::Unsupported`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitFences {
+    once_since: Option<i64>,
+    apply_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl CommitFences {
+    /// No fence.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            once_since: None,
+            apply_until: None,
+        }
+    }
+
+    /// Commits only if no snapshot after `since` was committed with this
+    /// commit's extra information, its receipt
+    /// ([`SnapshotCommitMetadata::with_extra_info`]); one that was refuses the
+    /// commit as [`DuckLakeError::ReceiptCommitted`]. The check runs after the
+    /// commit takes its snapshot id, so it sees every commit before it, and a
+    /// receipt commits once after `since` however many writers try. A commit
+    /// without extra information is refused as
+    /// [`DuckLakeError::InvalidConfig`].
+    #[must_use]
+    pub const fn with_once_since(mut self, since: i64) -> Self {
+        self.once_since = Some(since);
+        self
+    }
+
+    /// Commits only while the catalog database's clock (`clock_timestamp()`)
+    /// is not past `deadline`, checked just before `COMMIT`; later the commit
+    /// is refused as [`DuckLakeError::DeadlinePassed`]. The client's clock plays
+    /// no part, so a caller that reads the same database's clock knows that no
+    /// commit lands once the deadline, plus the time a `COMMIT` takes, has
+    /// passed.
+    #[must_use]
+    pub const fn with_apply_until(mut self, deadline: chrono::DateTime<chrono::Utc>) -> Self {
+        self.apply_until = Some(deadline);
+        self
+    }
+
+    /// The snapshot after which the commit's receipt must not have committed.
+    #[must_use]
+    pub const fn once_since(&self) -> Option<i64> {
+        self.once_since
+    }
+
+    /// The commit's deadline by the catalog database's clock.
+    #[must_use]
+    pub const fn apply_until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.apply_until
+    }
+
+    /// Whether the commit holds no fence.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.once_since.is_none() && self.apply_until.is_none()
+    }
+}
+
+/// Refuses what only the single-catalog PostgreSQL writer commits: a stage
+/// that writes no rows or checks or writes a tag, and a commit's fences.
+pub(crate) fn refuse_conditions(writes: &[StagedTableWrite], fences: &CommitFences) -> Result<()> {
     if writes.iter().any(|write| !write.tags.is_empty()) {
         return Err(DuckLakeError::Unsupported(
             "table tags in a commit are not supported by this metadata writer".to_string(),
+        ));
+    }
+    if writes.iter().any(StagedTableWrite::writes_no_rows) {
+        return Err(DuckLakeError::Unsupported(
+            "a stage that writes no rows is not supported by this metadata writer".to_string(),
+        ));
+    }
+    if !fences.is_empty() {
+        return Err(DuckLakeError::Unsupported(
+            "commit fences are not supported by this metadata writer".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a commit whose conditions cannot hold as written: a stage that
+/// writes no rows and checks no tag, which conditions nothing without the
+/// commit's expected base, and a receipt fence on a commit with no receipt.
+pub(crate) fn refuse_unfounded_conditions(
+    writes: &[StagedTableWrite],
+    commit_metadata: &SnapshotCommitMetadata,
+    expected_base_snapshot_id: Option<i64>,
+    fences: &CommitFences,
+) -> Result<()> {
+    if expected_base_snapshot_id.is_none()
+        && writes
+            .iter()
+            .any(|write| write.writes_no_rows() && write.tags.is_empty())
+    {
+        return Err(DuckLakeError::InvalidConfig(
+            "a table staged unchanged requires the commit's expected base snapshot".to_string(),
+        ));
+    }
+    if fences.once_since.is_some() && commit_metadata.extra_info().is_none() {
+        return Err(DuckLakeError::InvalidConfig(
+            "a commit made once since a snapshot requires extra information as its receipt"
+                .to_string(),
         ));
     }
     Ok(())
@@ -3333,6 +3436,7 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// Implementations allocate one snapshot, evaluate the optional table-state
     /// fence once for the complete write, and make every table change visible
     /// together. A returned error must leave no staged metadata visible.
+    /// One that does not check `fences` refuses them unless they are empty.
     /// `writes` holds one stage per table, which
     /// [`DuckLakeWriteTransaction`](crate::DuckLakeWriteTransaction) guarantees
     /// by joining successive staging calls for a table; implementations refuse
@@ -3342,6 +3446,7 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
         _writes: &[StagedTableWrite],
         _commit_metadata: &SnapshotCommitMetadata,
         _expected_base_snapshot_id: Option<i64>,
+        _fences: &CommitFences,
     ) -> Result<MultiTableCommit> {
         Err(DuckLakeError::InvalidConfig(
             "multi-table writes are not supported by this metadata writer".to_string(),

@@ -80,33 +80,55 @@ impl LakePool {
         Ok(connection)
     }
 
-    /// Waits for `table`'s write lock in this lake and holds it until the
-    /// returned lock is released or dropped.
+    /// Waits for the write locks of `tables` in this lake, on one connection in
+    /// one transaction, and holds them until the returned lock is released or
+    /// dropped.
     ///
-    /// Nothing in this crate takes it. It is for callers whose writes to one
+    /// Nothing in this crate takes them. They are for callers whose writes to a
     /// table must not interleave, such as a keyed write that reads which keys
-    /// exist and then commits: without it, a write committed in between makes
+    /// exist and then commits: without them, a write committed in between makes
     /// the second one conflict. Lakes in other schemas lock their tables apart.
-    /// The lock is keyed by a hash of the schema and the name, so two tables
-    /// whose hashes collide wait for each other, which delays but never breaks
-    /// them.
+    ///
+    /// Each lock is keyed by a hash of the schema and the name
+    /// ([`TableLock::keys`]). The keys are deduplicated and taken in their own
+    /// order, not the names', so callers locking overlapping tables in any order
+    /// wait for each other rather than deadlock, and two names whose hashes
+    /// collide are one lock, which delays but never breaks them.
     ///
     /// The wait runs on the catalog runtime, like every other use of the pool, so
     /// a connection it opens never belongs to the caller's runtime. A caller that
-    /// stops waiting leaves it to finish there and release the lock at once.
-    pub async fn lock_table(&self, table: &str) -> Result<TableLock, sqlx::Error> {
+    /// stops waiting leaves it to finish there and release the locks at once.
+    pub async fn lock_tables<I>(&self, tables: I) -> Result<TableLock, sqlx::Error>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
         let pool = self.pool.clone();
         let schema = self.search_path.clone().unwrap_or_default();
-        let table = table.to_string();
+        let tables: Vec<String> = tables
+            .into_iter()
+            .map(|table| table.as_ref().to_string())
+            .collect();
         crate::metadata_provider::connect_on_catalog_runtime(async move {
             let mut transaction = pool.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
-                .bind(schema)
-                .bind(table)
-                .execute(&mut *transaction)
-                .await?;
+            let mut keys: Vec<(i32, i32)> =
+                sqlx::query_as("SELECT hashtext($1), hashtext(name) FROM unnest($2::text[]) name")
+                    .bind(&schema)
+                    .bind(&tables)
+                    .fetch_all(&mut *transaction)
+                    .await?;
+            keys.sort_unstable();
+            keys.dedup();
+            for (schema_key, table_key) in &keys {
+                sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                    .bind(schema_key)
+                    .bind(table_key)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
             Ok(TableLock {
                 transaction,
+                keys,
             })
         })
         .await
@@ -125,19 +147,26 @@ impl LakePool {
     }
 }
 
-/// One table's write lock, held until it is dropped or released.
+/// Tables' write locks, held until they are dropped or released.
 ///
-/// It is a transaction-scoped advisory lock on a connection of its own, so it is
-/// released when the transaction ends, however the holder ends: a dropped lock
-/// rolls back when its connection goes back to the pool, and a connection that
-/// is lost takes the lock with it.
+/// They are transaction-scoped advisory locks on a connection of their own, so
+/// they are released when the transaction ends, however the holder ends: a
+/// dropped lock rolls back when its connection goes back to the pool, and a
+/// connection that is lost takes the locks with it.
 #[derive(Debug)]
 pub struct TableLock {
     transaction: Transaction<'static, Postgres>,
+    keys: Vec<(i32, i32)>,
 }
 
 impl TableLock {
-    /// Releases the lock now, rather than when the connection is next used.
+    /// The advisory lock keys held, `(hashtext(schema), hashtext(table))`, in
+    /// the order they were taken: ascending, each once.
+    pub fn keys(&self) -> &[(i32, i32)] {
+        &self.keys
+    }
+
+    /// Releases the locks now, rather than when the connection is next used.
     pub async fn release(self) -> Result<(), sqlx::Error> {
         self.transaction.rollback().await
     }

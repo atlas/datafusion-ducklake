@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DuckLakeCatalog::checkpoint` runs official's `CHECKPOINT`, and `MetadataWriter::maintenance`
   exposes expire and cleanup, on every writable backend but single-catalog PostgreSQL.
 - `cleanup_old_files_mysql` and `delete_orphaned_files_mysql` clean up MySQL catalogs.
+- `DuckLakeWriteTransaction::stage_unchanged` conditions a single-catalog PostgreSQL commit on
+  a table it does not write: a table moved since the expected base refuses it as `Conflict`.
+- `CommitFences`, through `DuckLakeWriteTransaction::with_fences`: a single-catalog PostgreSQL
+  commit made once per receipt since a snapshot, and refused past a deadline by its clock.
+- `LakePool::lock_tables` takes several tables' write locks on one connection, each once, in
+  the order of their lock keys.
 
 ### Changed
 
@@ -62,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an arm to exhaustive matches. Its source is the error a `PostgresCommitGuard` refused a
   commit with. Nothing was committed, so a caller may treat it like any other failure before
   `COMMIT`; it is never `CommitOutcomeUnknown`.
+- **BREAKING**: `DuckLakeError` gains `ReceiptCommitted` and `DeadlinePassed`, with the
+  `write-postgres` feature; add arms to exhaustive matches.
+- **BREAKING**: `LakePool::lock_tables` replaces `lock_table`; pass the one table as a list.
+- **BREAKING** for `MetadataWriter` implementors and callers: `commit_multi_table` takes
+  `&CommitFences`; pass `&CommitFences::new()`, and refuse fences a writer does not check.
 - **BREAKING** for `MetadataProvider` implementors and wrappers: implement or forward the new
   methods (see Added); their defaults fail with `Unsupported` on inlined data instead of
   reading or flushing it.

@@ -5164,6 +5164,7 @@ impl MetadataWriter for SqliteMetadataWriter {
                 "commit_multi_table requires at least one table stage".to_string(),
             ));
         }
+        crate::metadata_writer::refuse_table_tags(writes)?;
         let table_ids = writes
             .iter()
             .map(|write| write.table_id)
@@ -7444,6 +7445,7 @@ mod tests {
                 rewritten_deletes: Vec::new(),
                 dropped_files: Vec::new(),
                 inlined_flush: false,
+                tags: crate::metadata_writer::TableTags::default(),
             });
         }
         let commit = writer

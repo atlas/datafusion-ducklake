@@ -2392,6 +2392,97 @@ pub enum StagedTableData {
     None,
 }
 
+/// A table tag as a commit sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagValue {
+    /// No live tag of the key.
+    Absent,
+    /// A live tag holding this value.
+    Value(String),
+}
+
+/// Tags one stage checks and writes on its table, in the catalog transaction
+/// that commits it.
+///
+/// Every stage's expectations are checked against the catalog as the commit
+/// finds it, before any stage writes: a key holding another value, a live tag
+/// with SQL `NULL` included, refuses the whole commit as
+/// [`DuckLakeError::Conflict`], and nothing commits. Snapshot ids are taken in
+/// commit order, so the check sees every commit before this one.
+///
+/// A written key ends its live tag and begins the new value at the commit's
+/// snapshot, also when the value is the same, so a tag's `begin_snapshot` is
+/// the last commit that wrote it. [`TagValue::Absent`] ends the live tag.
+///
+/// A stage that writes tags and changes nothing else records
+/// `altered_table:<id>` and bumps `schema_version`, as
+/// [`MetadataWriter::set_tag`] does. Tags a stage writes beside its rows record
+/// no change of their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableTags {
+    pub(crate) expected: Vec<(String, TagValue)>,
+    pub(crate) written: Vec<(String, TagValue)>,
+}
+
+impl TableTags {
+    /// Requires `key` to hold `value` when the commit is made.
+    pub fn expect(mut self, key: &str, value: TagValue) -> Result<Self> {
+        validate_name(key, "Tag key")?;
+        match self.expected.iter().find(|(expected, _)| expected == key) {
+            Some((_, held)) if *held == value => {},
+            Some(_) => {
+                return Err(DuckLakeError::InvalidConfig(format!(
+                    "tag '{key}' is expected to hold two values"
+                )));
+            },
+            None => self.expected.push((key.to_string(), value)),
+        }
+        Ok(self)
+    }
+
+    /// Writes `value` to `key` at the commit's snapshot.
+    pub fn write(mut self, key: &str, value: TagValue) -> Result<Self> {
+        validate_name(key, "Tag key")?;
+        if self.written.iter().any(|(written, _)| written == key) {
+            return Err(DuckLakeError::InvalidConfig(format!(
+                "tag '{key}' is written twice"
+            )));
+        }
+        self.written.push((key.to_string(), value));
+        Ok(self)
+    }
+
+    /// Whether the stage neither checks nor writes a tag.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.expected.is_empty() && self.written.is_empty()
+    }
+
+    /// The tags `other` checks and writes, added to these.
+    pub(crate) fn join(&mut self, other: Self) -> Result<()> {
+        let mut joined = std::mem::take(self);
+        for (key, value) in other.expected {
+            joined = joined.expect(&key, value)?;
+        }
+        for (key, value) in other.written {
+            joined = joined.write(&key, value)?;
+        }
+        *self = joined;
+        Ok(())
+    }
+}
+
+/// Refuses `writes` when a stage checks or writes a tag, for a writer whose
+/// commits do not.
+pub(crate) fn refuse_table_tags(writes: &[StagedTableWrite]) -> Result<()> {
+    if writes.iter().any(|write| !write.tags.is_empty()) {
+        return Err(DuckLakeError::Unsupported(
+            "table tags in a commit are not supported by this metadata writer".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// One table's staged changes in a multi-table write.
 #[derive(Debug, Clone)]
 pub struct StagedTableWrite {
@@ -2423,6 +2514,8 @@ pub struct StagedTableWrite {
     /// Set by the deprecated `DuckLakeTableWriter::flush_inlined_data`: the
     /// stage moves inlined rows into Parquet without changing logical rows.
     pub(crate) inlined_flush: bool,
+    /// Tags the commit checks and writes on the table.
+    pub(crate) tags: TableTags,
 }
 
 impl StagedTableWrite {
@@ -2484,6 +2577,30 @@ impl StagedTableWrite {
     #[must_use]
     pub fn inlined_deletes(&self) -> &[InlinedRowRef] {
         &self.inlined_deletes
+    }
+
+    /// Returns the tags the commit checks and writes on the table.
+    #[must_use]
+    pub const fn tags(&self) -> &TableTags {
+        &self.tags
+    }
+
+    /// Whether the stage changes nothing but the table's tags: one that
+    /// [`DuckLakeWriteTransaction::stage_tags`](crate::DuckLakeWriteTransaction::stage_tags)
+    /// made, which alone names no columns.
+    #[must_use]
+    pub fn only_tags(&self) -> bool {
+        self.columns.is_empty()
+            && matches!(self.data, StagedTableData::None)
+            && self.positional_deletes.is_empty()
+            && self.rewritten_deletes.is_empty()
+            && self.inlined_deletes.is_empty()
+            && self.inlined_file_deletes.is_empty()
+            && self.dropped_files.is_empty()
+            && self.snapshot_id_columns.is_empty()
+            && self.inlined_row_ids.is_none()
+            && !self.inlined_flush
+            && self.mode == WriteMode::Append
     }
 
     /// Returns whether this stage moves inlined rows into Parquet without changing logical rows.
@@ -4866,6 +4983,27 @@ mod tests {
             },
             other => panic!("Expected InvalidConfig, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn table_tags_take_one_value_per_key() {
+        let value = |v: &str| TagValue::Value(v.to_string());
+        let tags = TableTags::default()
+            .expect("k", value("a"))
+            .unwrap()
+            .expect("k", value("a"))
+            .unwrap();
+        assert_eq!(tags.expected.len(), 1, "the same expectation once");
+        assert!(tags.clone().expect("k", TagValue::Absent).is_err());
+        let written = tags.write("k", value("b")).unwrap();
+        assert!(written.clone().write("k", value("b")).is_err());
+        let mut joined = written.clone();
+        assert!(
+            joined
+                .join(TableTags::default().write("k", value("c")).unwrap())
+                .is_err()
+        );
+        assert!(TableTags::default().write("", value("a")).is_err());
     }
 
     #[test]

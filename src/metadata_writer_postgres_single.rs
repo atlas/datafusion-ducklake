@@ -35,11 +35,11 @@ use crate::metadata_writer::directory_path;
 use crate::metadata_writer::{
     ColumnDef, ColumnStat, CommitIds, ConflictScope, DataFileInfo, DeleteFileEntry,
     ExistingCatalogColumn, InlinedRowRef, MetadataWriter, MultiTableCommit, SnapshotCommitMetadata,
-    SourceFile, StagedTableData, StagedTableWrite, WriteMode, WriteSetupResult, assign_column_ids,
-    catalog_column_defs, catalog_column_type_equal, catalog_column_type_requires_migration,
-    catalog_columns_differ, quote_snapshot_name, quote_snapshot_table, snapshot_has_change,
-    staged_table_write_changes, table_storage_changes, table_write_changes, tag_change,
-    top_level_column_ids, validate_delete_entries, validate_name,
+    SourceFile, StagedTableData, StagedTableWrite, TagValue, WriteMode, WriteSetupResult,
+    assign_column_ids, catalog_column_defs, catalog_column_type_equal,
+    catalog_column_type_requires_migration, catalog_columns_differ, quote_snapshot_name,
+    quote_snapshot_table, snapshot_has_change, staged_table_write_changes, table_storage_changes,
+    table_write_changes, tag_change, top_level_column_ids, validate_delete_entries, validate_name,
 };
 use crate::metadata_writer::{InlinedFlushTable, inlined_flush_changes, validate_inlined_flush};
 use crate::metadata_writer_postgres::apply_inlined_flush_at_snapshot;
@@ -1361,6 +1361,106 @@ async fn finalize_table_snapshot(
     })
 }
 
+/// The ids of the live table a stage that writes no rows names, refused as
+/// [`TableNotFound`](crate::DuckLakeError::TableNotFound) unless its id is that
+/// of the live table of its name.
+async fn live_named_table(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    write: &StagedTableWrite,
+    snapshot_id: i64,
+) -> Result<CommitIds> {
+    let schema_id: Option<i64> = sqlx::query_scalar(
+        "SELECT t.schema_id FROM ducklake_table t
+         JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+         WHERE t.table_id = $1 AND t.end_snapshot IS NULL
+           AND t.table_name = $2 AND s.schema_name = $3",
+    )
+    .bind(write.table_id)
+    .bind(&write.table_name)
+    .bind(&write.schema_name)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let schema_id = schema_id.ok_or_else(|| {
+        crate::DuckLakeError::TableNotFound(format!(
+            "{}.{} is not the live table {}",
+            write.schema_name, write.table_name, write.table_id
+        ))
+    })?;
+    Ok(CommitIds {
+        snapshot_id,
+        schema_id,
+        table_id: write.table_id,
+    })
+}
+
+/// Refuses as [`Conflict`](crate::DuckLakeError::Conflict) a commit that finds
+/// a tag of `table_id` holding another value than it expects.
+async fn check_table_tags(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: i64,
+    expected: &[(String, TagValue)],
+) -> Result<()> {
+    for (key, value) in expected {
+        let live: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT value FROM ducklake_tag
+             WHERE object_id = $1 AND key = $2 AND end_snapshot IS NULL",
+        )
+        .bind(table_id)
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let holds = match (&live, value) {
+            (None, TagValue::Absent) => true,
+            (Some(Some(live)), TagValue::Value(value)) => live == value,
+            _ => false,
+        };
+        if !holds {
+            return Err(crate::DuckLakeError::Conflict(format!(
+                "Transaction conflict - tag \"{key}\" of table \"{table_id}\" is not {value:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ends each written key's live tag of `table_id` and begins its new value at
+/// `snapshot_id`; [`TagValue::Absent`] begins none. Tells whether a tag changed:
+/// ending a key with no live tag changes nothing.
+async fn write_table_tags(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    snapshot_id: i64,
+    table_id: i64,
+    written: &[(String, TagValue)],
+) -> Result<bool> {
+    let mut changed = false;
+    for (key, value) in written {
+        let ended = sqlx::query(
+            "UPDATE ducklake_tag SET end_snapshot = $1
+             WHERE object_id = $2 AND key = $3 AND end_snapshot IS NULL",
+        )
+        .bind(snapshot_id)
+        .bind(table_id)
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+        changed |= ended.rows_affected() > 0;
+        if let TagValue::Value(value) = value {
+            changed = true;
+            sqlx::query(
+                "INSERT INTO ducklake_tag (object_id, begin_snapshot, end_snapshot, key, value)
+                 VALUES ($1, $2, NULL, $3, $4)",
+            )
+            .bind(table_id)
+            .bind(snapshot_id)
+            .bind(key)
+            .bind(value)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(changed)
+}
+
 impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
     fn drop_empty_superseded_inlined_tables(&self) -> Result<()> {
         block_on(async {
@@ -1399,13 +1499,33 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 "commit_multi_table requires one stage per table".to_string(),
             ));
         }
+        crate::metadata_writer::refuse_empty_commit(writes)?;
         // `initialize_schema` creates every catalog table, inlined data's included, so
         // a commit is DML alone and a login that may not create tables can make it.
         block_on(async {
             let mut tx = self.pool.begin().await?;
             let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
             let mut had_data = Vec::with_capacity(writes.len());
+            let mut no_rows = Vec::with_capacity(writes.len());
             for write in writes {
+                check_table_tags(&mut tx, write.table_id, &write.tags.expected).await?;
+                if write.writes_no_rows() {
+                    no_rows.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
+                    // Writing no rows, it still commits only if the table is unchanged
+                    // since the base the commit names.
+                    if let Some(expected) = expected_base_snapshot_id {
+                        detect_staged_conflict(
+                            write.table_id,
+                            expected,
+                            ConflictScope::of(write),
+                            &mut tx,
+                        )
+                        .await?;
+                    }
+                    had_data.push((false, false));
+                    continue;
+                }
+                no_rows.push(None);
                 // Official checks the table-level conflicts first.
                 check_staged_conflicts(&mut tx, write, Some(snapshot_id)).await?;
                 validate_staged_table(&mut tx, write).await?;
@@ -1436,7 +1556,11 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 had_data.push((files, inline));
             }
             let mut tables = Vec::with_capacity(writes.len());
-            for write in writes {
+            for (write, no_rows) in writes.iter().zip(&no_rows) {
+                if let Some(ids) = no_rows {
+                    tables.push(*ids);
+                    continue;
+                }
                 tables.push(
                     finalize_table_snapshot(
                         &mut tx,
@@ -1453,9 +1577,34 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     .await?,
                 );
             }
+            let mut retagged = false;
             for ((write, ids), (files, inline)) in writes.iter().zip(&tables).zip(had_data) {
+                // Its tags were checked on the table it staged; rows committed to another,
+                // one created under its name meanwhile, would carry tags nobody checked.
+                if ids.table_id != write.table_id && !write.tags.is_empty() {
+                    return Err(crate::DuckLakeError::Conflict(format!(
+                        "Transaction conflict - tags checked on table \"{}\" would be written to table \"{}\"",
+                        write.table_id, ids.table_id
+                    )));
+                }
                 let mut write = write.clone();
                 write.table_id = ids.table_id;
+                let changed =
+                    write_table_tags(&mut tx, snapshot_id, write.table_id, &write.tags.written)
+                        .await?;
+                if write.writes_no_rows() {
+                    if changed {
+                        retagged = true;
+                        record_snapshot_changes(
+                            &mut tx,
+                            snapshot_id,
+                            &format!("altered_table:{}", write.table_id),
+                            commit_metadata,
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
                 match &write.data {
                     StagedTableData::Files(files) => {
                         commit_files_at_snapshot(&mut tx, snapshot_id, &write, files).await?;
@@ -1493,6 +1642,11 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     commit_metadata,
                 )
                 .await?;
+            }
+            // Tags written by a stage without rows change the table as a
+            // comment does.
+            if retagged {
+                bump_schema_version(&mut tx, snapshot_id).await?;
             }
             self.commit_networked(tx).await?;
             Ok(MultiTableCommit {

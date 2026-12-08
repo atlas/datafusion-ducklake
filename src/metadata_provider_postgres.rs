@@ -6,6 +6,9 @@ use crate::inlined_filter::{
 };
 use crate::metadata_pool_postgres::LakePool;
 use crate::metadata_provider::{
+    ChangedDataFile, ChangedDeleteFile, RemovedRows, SnapshotRowChanges, snapshot_change_tokens,
+};
+use crate::metadata_provider::{
     ColumnTag, ColumnWithTable, DataFileChange, DeleteFileChange, DuckLakeFileColumnStatistics,
     DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData, DuckLakeInlinedDelete,
     DuckLakeNameMapping, DuckLakeNameMappingEntry, DuckLakeStatistics, DuckLakeTableColumn,
@@ -41,7 +44,8 @@ use std::sync::{Arc, OnceLock};
 
 /// Read `selection` of the inlined-data table `table` of `table_id` under
 /// `columns`, each resolved by column id against the schema version the table
-/// was written with. `None` when no row matches.
+/// was written with, at most `limit` rows when it is set. `None` when no row matches.
+#[allow(clippy::too_many_arguments)]
 async fn read_postgres_inlined_table(
     connection: &mut PgConnection,
     table_id: i64,
@@ -50,6 +54,7 @@ async fn read_postgres_inlined_table(
     selection: InlinedRowSelection,
     filter: Option<&InlinedFilter>,
     shape: InlinedReadShape,
+    limit: Option<i64>,
 ) -> Result<Option<DuckLakeInlinedRows>> {
     let schema: SchemaRef = Arc::new(shape.schema(columns)?);
     let InlinedTableLayout {
@@ -123,6 +128,10 @@ async fn read_postgres_inlined_table(
         selection.predicate(&system, "$1", "$2"),
         shape.order_by(&system, selection),
     );
+    let sql = match limit {
+        Some(limit) => format!("{sql} LIMIT {limit}"),
+        None => sql,
+    };
     let (first, second) = selection.bounds();
     let mut query = sqlx::query(AssertSqlSafe(sql.as_str()))
         .bind(first)
@@ -195,6 +204,52 @@ async fn read_postgres_inlined_table(
 fn is_missing_statistics_table(error: &sqlx::Error) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     message.contains("does not exist") || message.contains("undefined table")
+}
+
+/// Where a snapshot's removals from one data file are kept, gathered before the file
+/// itself is read.
+#[derive(Default)]
+struct RemovedFrom {
+    delete_files: Vec<ChangedDeleteFile>,
+    retired: bool,
+    inlined: Vec<i64>,
+    inlined_before: Vec<i64>,
+}
+
+/// A data file and the catalog's bounds of one of its columns, from the first twelve
+/// columns of `row`.
+fn changed_data_file(row: &sqlx::postgres::PgRow) -> Result<ChangedDataFile> {
+    let mut file = DuckLakeFileData::new(row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
+    file.footer_size = row.try_get(4)?;
+    file.encryption_key = row.try_get(5)?;
+    file.mapping_id = row.try_get(6)?;
+    Ok(ChangedDataFile {
+        data_file_id: row.try_get(0)?,
+        file,
+        begin_snapshot: row.try_get(7)?,
+        partial_max: row.try_get(8)?,
+        min_value: row.try_get(9)?,
+        max_value: row.try_get(10)?,
+        contains_nan: row.try_get(11)?,
+    })
+}
+
+/// A delete file of a snapshot's changes, from the columns of `row` from `first` on: path,
+/// path_is_relative, file_size_bytes, footer_size, encryption_key, begin_snapshot and
+/// delete_count.
+fn changed_delete_file(row: &sqlx::postgres::PgRow, first: usize) -> Result<ChangedDeleteFile> {
+    let mut file = DuckLakeFileData::new(
+        row.try_get(first)?,
+        row.try_get(first + 1)?,
+        row.try_get(first + 2)?,
+    );
+    file.footer_size = row.try_get(first + 3)?;
+    file.encryption_key = row.try_get(first + 4)?;
+    Ok(ChangedDeleteFile {
+        file,
+        begin_snapshot: row.try_get(first + 5)?,
+        delete_count: row.try_get(first + 6)?,
+    })
 }
 
 fn quote_ident(name: &str) -> String {
@@ -518,6 +573,7 @@ pub(crate) async fn scan_inlined_data_on(
             InlinedRowSelection::VisibleAt(snapshot_id),
             filter,
             InlinedReadShape::Scan,
+            None,
         )
         .await?
         {
@@ -556,7 +612,7 @@ pub(crate) async fn read_inlined_rows_on(
     let mut out = Vec::new();
     for table in registered_inlined_tables_on(connection, table_id).await? {
         if let Some(rows) = read_postgres_inlined_table(
-            connection, table_id, &table, columns, selection, filter, shape,
+            connection, table_id, &table, columns, selection, filter, shape, None,
         )
         .await?
         {
@@ -603,6 +659,7 @@ pub(crate) async fn inlined_table_for_flush_on(
         InlinedRowSelection::WrittenUpTo(snapshot_id),
         None,
         InlinedReadShape::Flush,
+        None,
     )
     .await
 }
@@ -1572,8 +1629,14 @@ impl MetadataProvider for PostgresMetadataProvider {
         table_id: i64,
         after: Option<i64>,
         through: Option<i64>,
-        limit: Option<usize>,
+        limit: Option<crate::metadata_provider::RowChangeLimit>,
     ) -> Result<Vec<crate::metadata_provider::TableRowChange>> {
+        use crate::metadata_provider::RowChangeLimit;
+        let (limit, newest) = match limit {
+            Some(RowChangeLimit::Newest(limit)) => (Some(limit), true),
+            Some(RowChangeLimit::Oldest(limit)) => (Some(limit), false),
+            None => (None, false),
+        };
         let limit = limit.map(i64::try_from).transpose().map_err(|error| {
             crate::DuckLakeError::InvalidConfig(format!("a limit past i64: {error}"))
         })?;
@@ -1592,7 +1655,12 @@ impl MetadataProvider for PostgresMetadataProvider {
             // file, or a data file it ended. The time is read as microseconds since the epoch,
             // which a `TIMESTAMP` the writer stores in UTC and a `TIMESTAMPTZ` both give,
             // whatever the session's `DateStyle` or time zone.
-            let rows = sqlx::query(
+            let order = if newest {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            let rows = sqlx::query(AssertSqlSafe(format!(
                 "WITH entries AS (
                     SELECT snapshot_id,
                            regexp_split_to_array(
@@ -1640,10 +1708,10 @@ impl MetadataProvider for PostgresMetadataProvider {
                      LIMIT 1
                  ) AS snapshot ON TRUE
                  WHERE named.inserted OR named.inlined_deleted OR named.deleted
-                 -- Newest first from `through`, as far as the limit reaches.
-                 ORDER BY named.snapshot_id DESC
-                 LIMIT $4",
-            )
+                 -- From the end the limit counts from, as far as it reaches.
+                 ORDER BY named.snapshot_id {order}
+                 LIMIT $4"
+            )))
             .bind(table_id)
             .bind(after.unwrap_or(-1))
             .bind(through)
@@ -1714,11 +1782,288 @@ impl MetadataProvider for PostgresMetadataProvider {
                 }
             }
             tx.commit().await?;
-            // A snapshot that named the table's rows but changed none, a flush, is left out.
-            changes.reverse();
-            changes.retain(|change| {
-                change.inserted || change.removed != crate::metadata_provider::RowsRemoved::No
-            });
+            if newest {
+                changes.reverse();
+            }
+            Ok(changes)
+        })
+    }
+
+    fn snapshot_row_changes(
+        &self,
+        table_id: i64,
+        snapshot_id: i64,
+        column: &DuckLakeTableColumn,
+        limit: u64,
+    ) -> Result<SnapshotRowChanges> {
+        // One more than `limit`, so a caller can tell there were more.
+        let rows = i64::try_from(limit).unwrap_or(i64::MAX - 1) + 1;
+        block_on(async {
+            let capabilities = self.schema_capabilities().await?;
+            let data_partial_max = match capabilities.data_file_partial_max {
+                true => "data.partial_max::BIGINT",
+                false => "NULL::BIGINT",
+            };
+            let delete_partial_max = match capabilities.delete_file_partial_max {
+                true => "del.partial_max::BIGINT",
+                false => "NULL::BIGINT",
+            };
+            // Every read sees one snapshot of the catalog, so a flush committed between two
+            // of them cannot move rows out of the sight of both.
+            let mut connection = self.pool.acquire().await?;
+            let mut tx = sqlx::Connection::begin_with(
+                &mut *connection,
+                "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            )
+            .await?;
+            let (kept, made): (bool, Option<String>) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM ducklake_snapshot WHERE snapshot_id = $1),
+                        (SELECT changes_made FROM ducklake_snapshot_changes
+                         WHERE snapshot_id = $1)",
+            )
+            .bind(snapshot_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !kept {
+                return Err(crate::DuckLakeError::InvalidSnapshot(format!(
+                    "snapshot {snapshot_id} is not kept"
+                )));
+            }
+            let (inserted, removed) = match made.as_deref() {
+                Some(made) => {
+                    let names = |kinds: [&str; 2]| {
+                        snapshot_change_tokens(made).any(|token| {
+                            kinds
+                                .iter()
+                                .any(|kind| token == format!("{kind}:{table_id}"))
+                        })
+                    };
+                    (
+                        names(["inserted_into_table", "inlined_insert"]),
+                        names(["deleted_from_table", "inlined_delete"]),
+                    )
+                },
+                None => (true, true),
+            };
+            // A data file with the catalog's bounds of the column, in the columns
+            // `changed_data_file` reads.
+            let data_file_columns = format!(
+                "data.data_file_id, data.path, data.path_is_relative, data.file_size_bytes,
+                 data.footer_size, data.encryption_key, data.mapping_id, data.begin_snapshot,
+                 {data_partial_max}, stats.min_value, stats.max_value, stats.contains_nan"
+            );
+            let data_files = "ducklake_data_file AS data
+                 LEFT JOIN ducklake_file_column_stats AS stats
+                   ON stats.data_file_id = data.data_file_id AND stats.column_id = $3";
+            let mut changes = SnapshotRowChanges::default();
+            if inserted {
+                // The files it added, and those spanning it whose rows record their own.
+                let rows = sqlx::query(AssertSqlSafe(format!(
+                    "SELECT {data_file_columns} FROM {data_files}
+                     WHERE data.table_id = $1 AND data.begin_snapshot = $2
+                     UNION ALL
+                     SELECT {data_file_columns} FROM {data_files}
+                     WHERE data.table_id = $1 AND data.begin_snapshot < $2
+                       AND {data_partial_max} >= $2
+                     ORDER BY 1"
+                )))
+                .bind(table_id)
+                .bind(snapshot_id)
+                .bind(column.column_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                changes.written = rows.iter().map(changed_data_file).collect::<Result<_>>()?;
+            }
+            if removed {
+                let mut by_file: std::collections::BTreeMap<i64, RemovedFrom> =
+                    std::collections::BTreeMap::new();
+                // Those that begin at it, and those that record each deletion's snapshot
+                // and span it: one with `partial_max`, or one a later flush wrote, which
+                // begins at its earliest deletion and leaves `partial_max` unset, as
+                // official's does.
+                let delete_files = sqlx::query(AssertSqlSafe(format!(
+                    "SELECT del.data_file_id, del.path, del.path_is_relative,
+                            del.file_size_bytes, del.footer_size, del.encryption_key,
+                            del.begin_snapshot, del.delete_count
+                     FROM ducklake_delete_file AS del
+                     WHERE del.table_id = $1 AND del.begin_snapshot <= $2
+                       AND (del.begin_snapshot = $2
+                            OR {delete_partial_max} >= $2
+                            OR ({delete_partial_max} IS NULL
+                                AND (del.end_snapshot IS NULL OR del.end_snapshot > $2)
+                                AND EXISTS (
+                                    SELECT 1 FROM ducklake_snapshot_changes AS later
+                                    WHERE later.snapshot_id > $2
+                                      AND strpos(later.changes_made, ':' || $1) > 0
+                                      AND 'inline_flush:' || $1 = ANY(regexp_split_to_array(
+                                          later.changes_made,
+                                          ',(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)'
+                                      ))
+                                )))
+                     ORDER BY del.data_file_id, del.begin_snapshot"
+                )))
+                .bind(table_id)
+                .bind(snapshot_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                for row in &delete_files {
+                    by_file
+                        .entry(row.try_get(0)?)
+                        .or_default()
+                        .delete_files
+                        .push(changed_delete_file(row, 1)?);
+                }
+                let retired: Vec<i64> = sqlx::query_scalar(
+                    "SELECT data_file_id FROM ducklake_data_file
+                     WHERE table_id = $1 AND end_snapshot = $2",
+                )
+                .bind(table_id)
+                .bind(snapshot_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                for data_file_id in &retired {
+                    by_file.entry(*data_file_id).or_default().retired = true;
+                }
+                // Deletions of file rows kept inlined, in a table only a table that had one
+                // has; asked first, since a failed statement would end the transaction.
+                let inlined_table = quote_ident(&inlined_delete_table_name(table_id)?);
+                let has_inlined: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                    .bind(&inlined_table)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if has_inlined {
+                    let inlined: Vec<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                        "SELECT file_id, row_id FROM {inlined_table} WHERE begin_snapshot = $1
+                         LIMIT $2"
+                    )))
+                    .bind(snapshot_id)
+                    .bind(rows)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    for (data_file_id, position) in inlined {
+                        by_file
+                            .entry(data_file_id)
+                            .or_default()
+                            .inlined
+                            .push(position);
+                    }
+                    if !retired.is_empty() {
+                        let before: Vec<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                            "SELECT file_id, row_id FROM {inlined_table}
+                             WHERE file_id = ANY($1) AND begin_snapshot < $2
+                             LIMIT $3"
+                        )))
+                        .bind(&retired)
+                        .bind(snapshot_id)
+                        .bind(rows)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                        for (data_file_id, position) in before {
+                            by_file
+                                .entry(data_file_id)
+                                .or_default()
+                                .inlined_before
+                                .push(position);
+                        }
+                    }
+                }
+                if !by_file.is_empty() {
+                    let ids = by_file.keys().copied().collect::<Vec<_>>();
+                    // Each file with the delete file a read just before the snapshot saw.
+                    let rows = sqlx::query(AssertSqlSafe(format!(
+                        "SELECT {data_file_columns}, before.path, before.path_is_relative,
+                                before.file_size_bytes, before.footer_size,
+                                before.encryption_key, before.begin_snapshot,
+                                before.delete_count
+                         FROM {data_files}
+                         LEFT JOIN LATERAL (
+                             SELECT earlier.path, earlier.path_is_relative,
+                                    earlier.file_size_bytes, earlier.footer_size,
+                                    earlier.encryption_key, earlier.begin_snapshot,
+                                    earlier.delete_count
+                             FROM ducklake_delete_file AS earlier
+                             WHERE earlier.table_id = $1
+                               AND earlier.data_file_id = data.data_file_id
+                               AND earlier.begin_snapshot < $2
+                               AND (earlier.end_snapshot IS NULL
+                                    OR earlier.end_snapshot >= $2)
+                             ORDER BY earlier.begin_snapshot DESC, earlier.delete_file_id DESC
+                             LIMIT 1
+                         ) AS before ON TRUE
+                         WHERE data.table_id = $1 AND data.data_file_id = ANY($4)
+                         ORDER BY data.data_file_id"
+                    )))
+                    .bind(table_id)
+                    .bind(snapshot_id)
+                    .bind(column.column_id)
+                    .bind(&ids)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    for row in &rows {
+                        let data_file = changed_data_file(row)?;
+                        let Some(from) = by_file.remove(&data_file.data_file_id) else {
+                            continue;
+                        };
+                        let deleted_before = match row.try_get::<Option<String>, _>(12)? {
+                            Some(_) => Some(changed_delete_file(row, 12)?),
+                            None => None,
+                        };
+                        changes.removed.push(RemovedRows {
+                            data_file,
+                            delete_files: from.delete_files,
+                            deleted_before,
+                            retired: from.retired,
+                            inlined: from.inlined,
+                            inlined_before: from.inlined_before,
+                        });
+                    }
+                }
+            }
+            if capabilities.inlined_data_tables {
+                let columns = std::slice::from_ref(column);
+                let tables = registered_inlined_tables_on(&mut tx, table_id).await?;
+                for (wanted, selection, out) in [
+                    (
+                        inserted,
+                        InlinedRowSelection::InsertedBetween {
+                            start: snapshot_id,
+                            end: snapshot_id,
+                        },
+                        &mut changes.inlined_written,
+                    ),
+                    (
+                        removed,
+                        InlinedRowSelection::DeletedBetween {
+                            start: snapshot_id,
+                            end: snapshot_id,
+                        },
+                        &mut changes.inlined_removed,
+                    ),
+                ] {
+                    let mut left = rows;
+                    for table in tables.iter().filter(|_| wanted) {
+                        if left == 0 {
+                            break;
+                        }
+                        if let Some(read) = read_postgres_inlined_table(
+                            &mut tx,
+                            table_id,
+                            table,
+                            columns,
+                            selection,
+                            None,
+                            InlinedReadShape::Changes,
+                            Some(left),
+                        )
+                        .await?
+                        {
+                            left -= i64::try_from(read.row_ids.len()).unwrap_or(left);
+                            out.push(read);
+                        }
+                    }
+                }
+            }
+            tx.commit().await?;
             Ok(changes)
         })
     }

@@ -170,10 +170,21 @@ impl MetadataProvider for OverlayBaseProvider {
         table_id: i64,
         after: Option<i64>,
         through: Option<i64>,
-        limit: Option<usize>,
+        limit: Option<crate::metadata_provider::RowChangeLimit>,
     ) -> Result<Vec<crate::metadata_provider::TableRowChange>> {
         self.inner
             .list_table_row_changes(table_id, after, through, limit)
+    }
+
+    fn snapshot_row_changes(
+        &self,
+        table_id: i64,
+        snapshot_id: i64,
+        column: &DuckLakeTableColumn,
+        limit: u64,
+    ) -> Result<crate::metadata_provider::SnapshotRowChanges> {
+        self.inner
+            .snapshot_row_changes(table_id, snapshot_id, column, limit)
     }
 
     fn list_schemas(&self, snapshot_id: i64) -> Result<Vec<SchemaMetadata>> {

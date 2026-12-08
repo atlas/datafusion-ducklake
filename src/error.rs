@@ -145,6 +145,16 @@ pub enum DuckLakeError {
     #[error("Write conflict: {0}")]
     Conflict(String),
 
+    /// A read of the keys a snapshot changed
+    /// ([`DuckLakeTable::changed_keys`](crate::DuckLakeTable::changed_keys)) counted more
+    /// work than its budget, so it stopped there and returned no key. What it counts is
+    /// in [`table_change_keys`](crate::table_change_keys).
+    #[error("Reading the keys snapshot {snapshot_id} changed passed its budget of {budget}")]
+    ChangedKeysPastBudget {
+        snapshot_id: i64,
+        budget: u64,
+    },
+
     /// Generic error
     #[error("Internal error: {0}")]
     Internal(String),

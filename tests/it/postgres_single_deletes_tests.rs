@@ -637,7 +637,7 @@ async fn deletes_and_updates_are_listed_as_changes_of_their_table() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
-    use datafusion_ducklake::{MetadataProvider, RowsRemoved};
+    use datafusion_ducklake::{MetadataProvider, RowChangeLimit, RowsRemoved};
 
     let (pool, _container) = database().await.unwrap();
     let data = TempDir::new().unwrap();
@@ -781,7 +781,23 @@ async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
                 .list_table_row_changes(table, Some(seeded), Some(inlined), None)
                 .unwrap(),
             provider
-                .list_table_row_changes(table, Some(seeded), Some(inlined), Some(2))
+                .list_table_row_changes(
+                    table,
+                    Some(seeded),
+                    Some(inlined),
+                    Some(RowChangeLimit::Newest(2)),
+                )
+                .unwrap(),
+            provider
+                .list_table_row_changes(
+                    table,
+                    Some(seeded),
+                    Some(inlined),
+                    Some(RowChangeLimit::Oldest(2)),
+                )
+                .unwrap(),
+            provider
+                .list_table_row_changes(table, Some(deleted), None, Some(RowChangeLimit::Oldest(3)))
                 .unwrap(),
         )
     })
@@ -829,5 +845,15 @@ async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
     assert_eq!(
         told(&listed.2),
         [(deleted_six, false, Yes), (inlined, false, Yes)]
+    );
+    // The oldest of them as far as a limit reaches, read forward from the window's start.
+    assert_eq!(
+        told(&listed.3),
+        [(deleted, false, Yes), (rewritten, false, Unknown)]
+    );
+    // Through the latest when the window has no end.
+    assert_eq!(
+        told(&listed.4),
+        [(rewritten, false, Unknown), (appended, true, No), (deleted_six, false, Yes),]
     );
 }

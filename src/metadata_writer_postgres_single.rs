@@ -2648,15 +2648,17 @@ async fn check_table_tags(
 }
 
 /// Ends each written key's live tag of `table_id` and begins its new value at
-/// `snapshot_id`; [`TagValue::Absent`] begins none.
+/// `snapshot_id`; [`TagValue::Absent`] begins none. Tells whether a tag changed:
+/// ending a key with no live tag changes nothing.
 async fn write_table_tags(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     snapshot_id: i64,
     table_id: i64,
     written: &[(String, TagValue)],
-) -> Result<()> {
+) -> Result<bool> {
+    let mut changed = false;
     for (key, value) in written {
-        sqlx::query(
+        let ended = sqlx::query(
             "UPDATE ducklake_tag SET end_snapshot = $1
              WHERE object_id = $2 AND key = $3 AND end_snapshot IS NULL",
         )
@@ -2665,7 +2667,9 @@ async fn write_table_tags(
         .bind(key)
         .execute(&mut **tx)
         .await?;
+        changed |= ended.rows_affected() > 0;
         if let TagValue::Value(value) = value {
+            changed = true;
             sqlx::query(
                 "INSERT INTO ducklake_tag (object_id, begin_snapshot, end_snapshot, key, value)
                  VALUES ($1, $2, NULL, $3, $4)",
@@ -2678,7 +2682,7 @@ async fn write_table_tags(
             .await?;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
@@ -2731,6 +2735,17 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 check_table_tags(&mut tx, write.table_id, &write.tags.expected).await?;
                 if write.writes_no_rows() {
                     no_rows.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
+                    // Writing no rows, it still commits only if the table is unchanged
+                    // since the base the commit names.
+                    if let Some(expected) = expected_base_snapshot_id {
+                        detect_staged_conflict(
+                            write.table_id,
+                            expected,
+                            ConflictScope::of(write),
+                            &mut tx,
+                        )
+                        .await?;
+                    }
                     had_data.push((false, false));
                     continue;
                 }
@@ -2790,11 +2805,21 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             }
             let mut retagged = false;
             for ((write, ids), (files, inline)) in writes.iter().zip(&tables).zip(had_data) {
+                // Its tags were checked on the table it staged; rows committed to another,
+                // one created under its name meanwhile, would carry tags nobody checked.
+                if ids.table_id != write.table_id && !write.tags.is_empty() {
+                    return Err(crate::DuckLakeError::Conflict(format!(
+                        "Transaction conflict - tags checked on table \"{}\" would be written to table \"{}\"",
+                        write.table_id, ids.table_id
+                    )));
+                }
                 let mut write = write.clone();
                 write.table_id = ids.table_id;
-                write_table_tags(&mut tx, snapshot_id, write.table_id, &write.tags.written).await?;
+                let changed =
+                    write_table_tags(&mut tx, snapshot_id, write.table_id, &write.tags.written)
+                        .await?;
                 if write.writes_no_rows() {
-                    if !write.tags.written.is_empty() {
+                    if changed {
                         retagged = true;
                         record_snapshot_changes(
                             &mut tx,

@@ -68,6 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   snapshot of the catalog.
 - `DuckLakeTable::changed_keys` reads each key a snapshot wrote or removed in a table, in key order
   after a key and as far as a limit reaches, within a budget of work.
+- `TableTags` and `DuckLakeWriteTransaction::stage_tags`: a single-catalog PostgreSQL commit checks
+  the table tags a stage expects and writes the tags it stages, in the catalog transaction that
+  commits its rows; a commit that writes no rows and no tag is refused.
 
 ### Deprecated
 
@@ -124,6 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the commit. What is matched and written is unchanged.
 - **BREAKING**: `ColumnStat` and `FileColumnStat` gain `extra_stats`, and
   `GlobalColumnStat::has_extra_stats` becomes `extra_stats`, the row's text.
+- **BREAKING**: `StagedTableWrite` gains `tags`; the other writers refuse a stage with tags as
+  `Unsupported`.
 
 ### Fixed
 

@@ -5102,13 +5102,14 @@ impl MetadataWriter for MySqlMetadataWriter {
         writes: &[StagedTableWrite],
         commit_metadata: &SnapshotCommitMetadata,
         expected_base_snapshot_id: Option<i64>,
+        fences: &crate::metadata_writer::CommitFences,
     ) -> Result<MultiTableCommit> {
         if writes.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
                 "commit_multi_table requires at least one table stage".to_string(),
             ));
         }
-        crate::metadata_writer::refuse_table_tags(writes)?;
+        crate::metadata_writer::refuse_conditions(writes, fences)?;
         let table_ids = writes
             .iter()
             .map(|write| write.table_id)
@@ -6314,6 +6315,7 @@ mod tests {
                 std::slice::from_ref(&write),
                 &SnapshotCommitMetadata::default(),
                 None,
+                &Default::default(),
             )
             .unwrap();
         let schema_version: i64 = sqlx::query_scalar(
@@ -6350,7 +6352,12 @@ mod tests {
         let mut empty = write;
         empty.data = StagedTableData::Inlined(Vec::new());
         let error = writer
-            .commit_multi_table(&[empty], &SnapshotCommitMetadata::default(), None)
+            .commit_multi_table(
+                &[empty],
+                &SnapshotCommitMetadata::default(),
+                None,
+                &Default::default(),
+            )
             .unwrap_err();
         let state: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM ducklake_snapshot), (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name LIKE 'ducklake_inlined_data_%')").fetch_one(&writer.pool).await.unwrap();
         assert!(matches!(error, crate::DuckLakeError::InvalidConfig(_)));

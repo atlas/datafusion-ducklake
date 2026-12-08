@@ -26,7 +26,7 @@ use crate::Result;
 use crate::metadata_provider::DuckLakeInlinedData;
 use crate::metadata_writer::{
     ColumnDef, DataFileInfo, DeleteFileEntry, DeleteFileInfo, InlinedRowRef, MetadataWriter,
-    SnapshotCommitMetadata, StagedTableData, StagedTableWrite, WriteMode, WriteResult,
+    SnapshotCommitMetadata, StagedTableData, StagedTableWrite, TableTags, WriteMode, WriteResult,
     WriteSetupResult, validate_delete_entries,
 };
 use crate::parallel_encode::{EncodePool, EncodedRowGroup, RowGroupAppender, RowGroupQueue};
@@ -3316,6 +3316,7 @@ impl DuckLakeTableWriter {
                     dropped_files: Vec::new(),
                     inlined_flush: false,
                     exclusive: false,
+                    tags: TableTags::default(),
                 },
                 object_paths: Vec::new(),
                 files_written: 0,
@@ -3388,6 +3389,7 @@ impl DuckLakeTableWriter {
                 dropped_files: Vec::new(),
                 inlined_flush: false,
                 exclusive: false,
+                tags: TableTags::default(),
             },
             object_paths,
             files_written,
@@ -4231,6 +4233,7 @@ impl DuckLakeWriteTransaction<'_> {
                 dropped_files: Vec::new(),
                 inlined_flush: false,
                 exclusive: false,
+                tags: TableTags::default(),
             },
             object_paths,
             files_written: 0,
@@ -4245,6 +4248,55 @@ impl DuckLakeWriteTransaction<'_> {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Stages tags the commit checks and writes on the live table `table_id`,
+    /// named `schema_name.table_name` ([`TableTags`]). A stage of that table,
+    /// staged before or after, takes them; on its own the stage changes nothing
+    /// but the tags, and the commit refuses it as
+    /// [`TableNotFound`](crate::DuckLakeError::TableNotFound) unless the table
+    /// is live under that name.
+    pub fn stage_tags(
+        &mut self,
+        schema_name: &str,
+        table_name: &str,
+        table_id: i64,
+        tags: TableTags,
+    ) -> Result<()> {
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let prepared = PreparedTableWrite {
+            write: StagedTableWrite {
+                table_id,
+                schema_name: schema_name.to_string(),
+                table_name: table_name.to_string(),
+                // A stage of tags alone makes no conflict check, and a stage
+                // that joins it keeps its own base.
+                base_snapshot_id: 0,
+                mode: WriteMode::Append,
+                columns: Vec::new(),
+                column_ids: Vec::new(),
+                data: StagedTableData::None,
+                snapshot_id_columns: Vec::new(),
+                positional_deletes: Vec::new(),
+                inlined_deletes: Vec::new(),
+                inlined_row_ids: None,
+                inlined_file_deletes: Vec::new(),
+                rewritten_deletes: Vec::new(),
+                inserted_files: Vec::new(),
+                dropped_files: Vec::new(),
+                inlined_flush: false,
+                exclusive: false,
+                tags,
+            },
+            object_paths: Vec::new(),
+            files_written: 0,
+            records_written: 0,
+            rewrite_sources: Vec::new(),
+            row_mutation: false,
+        };
+        self.add_stage(prepared).map_err(|(error, _)| error)
     }
 
     /// Every object a stage of this transaction owns.
@@ -4286,16 +4338,38 @@ impl DuckLakeWriteTransaction<'_> {
             self.writes.push(prepared);
             return Ok(());
         };
-        if let Err(error) = joinable(&self.writes[existing], &prepared) {
-            let owned = self.owned_paths();
+        let refuse = |this: &Self, error, prepared: PreparedTableWrite| {
+            let owned = this.owned_paths();
             let refused = prepared
                 .object_paths
                 .into_iter()
                 .filter(|path| !owned.contains(path))
                 .collect();
-            return Err((error, refused));
+            Err((error, refused))
+        };
+        let mut tags = self.writes[existing].write.tags.clone();
+        if let Err(error) = tags.join(prepared.write.tags.clone()) {
+            return refuse(self, error, prepared);
+        }
+        // A stage of tags alone joins any stage of its table, and any stage
+        // joins one, keeping its own base and columns.
+        let staged = &mut self.writes[existing];
+        if staged.write.table_id == prepared.write.table_id {
+            if prepared.write.only_tags() {
+                staged.write.tags = tags;
+                return Ok(());
+            }
+            if staged.write.only_tags() {
+                *staged = prepared;
+                staged.write.tags = tags;
+                return Ok(());
+            }
+        }
+        if let Err(error) = joinable(&self.writes[existing], &prepared) {
+            return refuse(self, error, prepared);
         }
         join(&mut self.writes[existing], prepared);
+        self.writes[existing].write.tags = tags;
         Ok(())
     }
 
@@ -4496,6 +4570,7 @@ impl DuckLakeWriteTransaction<'_> {
                 dropped_files,
                 inlined_flush: false,
                 exclusive: false,
+                tags: TableTags::default(),
             },
             object_paths,
             files_written,
@@ -6976,6 +7051,7 @@ impl TableWriteSession {
             dropped_files: Vec::new(),
             inlined_flush: false,
             exclusive: false,
+            tags: TableTags::default(),
         }
         .with_materialized_nulls()?;
         let committed = self.with_inlining_limit(|| {

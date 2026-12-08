@@ -32,7 +32,7 @@ use crate::metadata_provider::{TagObjectType, TagTarget};
 use crate::metadata_writer::{
     ColumnDef, CommitIds, ConflictScope, DataFileInfo, DeleteFileEntry, ExistingCatalogColumn,
     InlinedRowRef, MetadataWriter, MultiTableCommit, ReservedTables, SnapshotCommitMetadata,
-    StagedTableData, StagedTableWrite, StoredTablePaths, WriteMode, WriteSetupResult,
+    StagedTableData, StagedTableWrite, StoredTablePaths, TagValue, WriteMode, WriteSetupResult,
     assign_column_ids, catalog_column_defs, catalog_column_type_equal,
     catalog_column_type_requires_migration, catalog_columns_differ, quote_snapshot_name,
     quote_snapshot_table, snapshot_has_change, staged_table_write_changes, table_write_changes,
@@ -2585,6 +2585,102 @@ async fn finalize_table_snapshot(
     })
 }
 
+/// The ids of the live table a stage of tags alone names, refused as
+/// [`TableNotFound`](crate::DuckLakeError::TableNotFound) unless its id is that
+/// of the live table of its name.
+async fn live_named_table(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    write: &StagedTableWrite,
+    snapshot_id: i64,
+) -> Result<CommitIds> {
+    let schema_id: Option<i64> = sqlx::query_scalar(
+        "SELECT t.schema_id FROM ducklake_table t
+         JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+         WHERE t.table_id = $1 AND t.end_snapshot IS NULL
+           AND t.table_name = $2 AND s.schema_name = $3",
+    )
+    .bind(write.table_id)
+    .bind(&write.table_name)
+    .bind(&write.schema_name)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let schema_id = schema_id.ok_or_else(|| {
+        crate::DuckLakeError::TableNotFound(format!(
+            "{}.{} is not the live table {}",
+            write.schema_name, write.table_name, write.table_id
+        ))
+    })?;
+    Ok(CommitIds {
+        snapshot_id,
+        schema_id,
+        table_id: write.table_id,
+    })
+}
+
+/// Refuses as [`Conflict`](crate::DuckLakeError::Conflict) a commit that finds
+/// a tag of `table_id` holding another value than it expects.
+async fn check_table_tags(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: i64,
+    expected: &[(String, TagValue)],
+) -> Result<()> {
+    for (key, value) in expected {
+        let live: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT value FROM ducklake_tag
+             WHERE object_id = $1 AND key = $2 AND end_snapshot IS NULL",
+        )
+        .bind(table_id)
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let holds = match (&live, value) {
+            (None, TagValue::Absent) => true,
+            (Some(Some(live)), TagValue::Value(value)) => live == value,
+            _ => false,
+        };
+        if !holds {
+            return Err(crate::DuckLakeError::Conflict(format!(
+                "Transaction conflict - tag \"{key}\" of table \"{table_id}\" is not {value:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ends each written key's live tag of `table_id` and begins its new value at
+/// `snapshot_id`; [`TagValue::Absent`] begins none.
+async fn write_table_tags(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    snapshot_id: i64,
+    table_id: i64,
+    written: &[(String, TagValue)],
+) -> Result<()> {
+    for (key, value) in written {
+        sqlx::query(
+            "UPDATE ducklake_tag SET end_snapshot = $1
+             WHERE object_id = $2 AND key = $3 AND end_snapshot IS NULL",
+        )
+        .bind(snapshot_id)
+        .bind(table_id)
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+        if let TagValue::Value(value) = value {
+            sqlx::query(
+                "INSERT INTO ducklake_tag (object_id, begin_snapshot, end_snapshot, key, value)
+                 VALUES ($1, $2, NULL, $3, $4)",
+            )
+            .bind(table_id)
+            .bind(snapshot_id)
+            .bind(key)
+            .bind(value)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
     fn drop_empty_superseded_inlined_tables(&self) -> Result<()> {
         self.block_on(async {
@@ -2629,7 +2725,15 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             let mut tx = self.pool.begin().await?;
             let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
             let mut had_data = Vec::with_capacity(writes.len());
+            let mut tagged = Vec::with_capacity(writes.len());
             for write in writes {
+                check_table_tags(&mut tx, write.table_id, &write.tags.expected).await?;
+                if write.only_tags() {
+                    tagged.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
+                    had_data.push((false, false));
+                    continue;
+                }
+                tagged.push(None);
                 // Official checks its conflicts first.
                 check_staged_conflicts(&mut tx, write, Some(snapshot_id)).await?;
                 validate_staged_table(&mut tx, write).await?;
@@ -2661,7 +2765,11 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 had_data.push((files, inline));
             }
             let mut tables = Vec::with_capacity(writes.len());
-            for write in writes {
+            for (write, tagged) in writes.iter().zip(&tagged) {
+                if let Some(ids) = tagged {
+                    tables.push(*ids);
+                    continue;
+                }
                 tables.push(
                     finalize_table_snapshot(
                         &mut tx,
@@ -2679,9 +2787,24 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     .await?,
                 );
             }
+            let mut tags_alone = false;
             for ((write, ids), (files, inline)) in writes.iter().zip(&tables).zip(had_data) {
                 let mut write = write.clone();
                 write.table_id = ids.table_id;
+                write_table_tags(&mut tx, snapshot_id, write.table_id, &write.tags.written).await?;
+                if write.only_tags() {
+                    if !write.tags.written.is_empty() {
+                        tags_alone = true;
+                        record_snapshot_changes(
+                            &mut tx,
+                            snapshot_id,
+                            &format!("altered_table:{}", write.table_id),
+                            commit_metadata,
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
                 crate::metadata_writer_postgres::apply_dropped_data_file_stats(
                     &mut tx,
                     write.table_id,
@@ -2729,6 +2852,10 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     commit_metadata,
                 )
                 .await?;
+            }
+            // Tags written alone change the table as a comment does.
+            if tags_alone {
+                bump_schema_version(&mut tx, snapshot_id).await?;
             }
             self.commit_networked(tx).await?;
             Ok(MultiTableCommit {

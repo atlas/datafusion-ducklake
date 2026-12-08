@@ -30,10 +30,10 @@ use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
 use crate::metadata_pool_postgres::LakePool;
 use crate::metadata_provider::{TagObjectType, TagTarget};
 use crate::metadata_writer::{
-    ColumnDef, CommitIds, ConflictScope, DataFileInfo, DeleteFileEntry, ExistingCatalogColumn,
-    InlinedRowRef, MetadataWriter, MultiTableCommit, ReservedTables, SnapshotCommitMetadata,
-    StagedTableData, StagedTableWrite, StoredTablePaths, TagValue, WriteMode, WriteSetupResult,
-    assign_column_ids, catalog_column_defs, catalog_column_type_equal,
+    ColumnDef, CommitFences, CommitIds, ConflictScope, DataFileInfo, DeleteFileEntry,
+    ExistingCatalogColumn, InlinedRowRef, MetadataWriter, MultiTableCommit, ReservedTables,
+    SnapshotCommitMetadata, StagedTableData, StagedTableWrite, StoredTablePaths, TagValue,
+    WriteMode, WriteSetupResult, assign_column_ids, catalog_column_defs, catalog_column_type_equal,
     catalog_column_type_requires_migration, catalog_columns_differ, quote_snapshot_name,
     quote_snapshot_table, snapshot_has_change, staged_table_write_changes, table_write_changes,
     tag_change, top_level_column_ids, validate_name,
@@ -2617,6 +2617,77 @@ async fn live_named_table(
     })
 }
 
+/// Refuses as [`Conflict`](crate::DuckLakeError::Conflict) a stage that writes
+/// no rows when its table moved after `base`: a snapshot since began or ended
+/// its catalog row, as a rename or drop does, a column, a data or delete file,
+/// or an inlined deletion.
+async fn detect_moved_since(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: i64,
+    base: i64,
+) -> Result<()> {
+    let moved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM ducklake_table
+         WHERE table_id = $1 AND (begin_snapshot > $2 OR end_snapshot > $2))",
+    )
+    .bind(table_id)
+    .bind(base)
+    .fetch_one(&mut **tx)
+    .await?;
+    if moved {
+        return Err(crate::DuckLakeError::Conflict(format!(
+            "Transaction conflict - table \"{table_id}\" was created, renamed or dropped \
+             since snapshot {base}"
+        )));
+    }
+    detect_staged_conflict(table_id, base, ConflictScope::Table, tx).await
+}
+
+/// Refuses as [`ReceiptCommitted`](crate::DuckLakeError::ReceiptCommitted) a
+/// commit whose receipt, its extra information, a snapshot after `since`
+/// carries. Run after the commit took its snapshot id, so every earlier commit
+/// is visible.
+async fn check_receipt_since(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    commit_metadata: &SnapshotCommitMetadata,
+    since: i64,
+) -> Result<()> {
+    let landed: Option<i64> = sqlx::query_scalar(
+        "SELECT MIN(snapshot_id) FROM ducklake_snapshot_changes
+         WHERE commit_extra_info = $1 AND snapshot_id > $2",
+    )
+    .bind(commit_metadata.extra_info())
+    .bind(since)
+    .fetch_one(&mut **tx)
+    .await?;
+    match landed {
+        Some(snapshot_id) => Err(crate::DuckLakeError::ReceiptCommitted {
+            snapshot_id,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses as [`DeadlinePassed`](crate::DuckLakeError::DeadlinePassed) a commit
+/// made after `deadline` by the database's clock: `clock_timestamp()`, which,
+/// unlike `now()`, is read when the statement runs rather than when the
+/// transaction began.
+async fn check_deadline(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    deadline: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await?;
+    if now > deadline {
+        return Err(crate::DuckLakeError::DeadlinePassed {
+            deadline,
+            now,
+        });
+    }
+    Ok(())
+}
+
 /// Refuses as [`Conflict`](crate::DuckLakeError::Conflict) a commit that finds
 /// a tag of `table_id` holding another value than it expects.
 async fn check_table_tags(
@@ -2708,6 +2779,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         writes: &[StagedTableWrite],
         commit_metadata: &SnapshotCommitMetadata,
         expected_base_snapshot_id: Option<i64>,
+        fences: &CommitFences,
     ) -> Result<MultiTableCommit> {
         if writes.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
@@ -2724,28 +2796,31 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             ));
         }
         crate::metadata_writer::refuse_empty_commit(writes)?;
+        crate::metadata_writer::refuse_unfounded_conditions(
+            writes,
+            commit_metadata,
+            expected_base_snapshot_id,
+            fences,
+        )?;
         // `initialize_schema` creates every catalog table, inlined data's included, so
         // a commit is DML alone and a login that may not create tables can make it.
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
             let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
+            if let Some(since) = fences.once_since() {
+                check_receipt_since(&mut tx, commit_metadata, since).await?;
+            }
             let mut had_data = Vec::with_capacity(writes.len());
             let mut no_rows = Vec::with_capacity(writes.len());
             for write in writes {
                 check_table_tags(&mut tx, write.table_id, &write.tags.expected).await?;
                 if write.writes_no_rows() {
-                    no_rows.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
                     // Writing no rows, it still commits only if the table is unchanged
                     // since the base the commit names.
                     if let Some(expected) = expected_base_snapshot_id {
-                        detect_staged_conflict(
-                            write.table_id,
-                            expected,
-                            ConflictScope::of(write),
-                            &mut tx,
-                        )
-                        .await?;
+                        detect_moved_since(&mut tx, write.table_id, expected).await?;
                     }
+                    no_rows.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
                     had_data.push((false, false));
                     continue;
                 }
@@ -2883,6 +2958,11 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             // comment does.
             if retagged {
                 bump_schema_version(&mut tx, snapshot_id).await?;
+            }
+            // The receipt is kept also when no stage recorded a change.
+            record_snapshot_changes(&mut tx, snapshot_id, "", commit_metadata).await?;
+            if let Some(deadline) = fences.apply_until() {
+                check_deadline(&mut tx, deadline).await?;
             }
             self.commit_networked(tx).await?;
             Ok(MultiTableCommit {

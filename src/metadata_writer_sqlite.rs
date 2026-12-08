@@ -6931,13 +6931,14 @@ impl MetadataWriter for SqliteMetadataWriter {
         writes: &[StagedTableWrite],
         commit_metadata: &SnapshotCommitMetadata,
         expected_base_snapshot_id: Option<i64>,
+        fences: &crate::metadata_writer::CommitFences,
     ) -> Result<MultiTableCommit> {
         if writes.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
                 "commit_multi_table requires at least one table stage".to_string(),
             ));
         }
-        crate::metadata_writer::refuse_table_tags(writes)?;
+        crate::metadata_writer::refuse_conditions(writes, fences)?;
         let table_ids = writes
             .iter()
             .map(|write| write.table_id)
@@ -9226,7 +9227,12 @@ mod tests {
             });
         }
         let commit = writer
-            .commit_multi_table(&writes, &SnapshotCommitMetadata::default(), None)
+            .commit_multi_table(
+                &writes,
+                &SnapshotCommitMetadata::default(),
+                None,
+                &Default::default(),
+            )
             .unwrap();
         let provider = crate::SqliteMetadataProvider::new(&format!(
             "sqlite:{}",
@@ -9275,6 +9281,7 @@ mod tests {
                 &[replacement.clone()],
                 &SnapshotCommitMetadata::default(),
                 Some(commit.snapshot_id),
+                &Default::default(),
             )
             .unwrap();
         let changes = provider.list_snapshot_changes().unwrap();
@@ -9305,6 +9312,7 @@ mod tests {
                 &[replacement],
                 &SnapshotCommitMetadata::default(),
                 Some(replaced.snapshot_id),
+                &Default::default(),
             )
             .unwrap();
         let remaining = provider
@@ -9359,6 +9367,7 @@ mod tests {
                 &[update],
                 &SnapshotCommitMetadata::default(),
                 Some(deleted.snapshot_id),
+                &Default::default(),
             )
             .unwrap();
         let latest = provider
@@ -9391,7 +9400,12 @@ mod tests {
             row_id: 3,
         }];
         let error = writer
-            .commit_multi_table(&[stale], &SnapshotCommitMetadata::default(), None)
+            .commit_multi_table(
+                &[stale],
+                &SnapshotCommitMetadata::default(),
+                None,
+                &Default::default(),
+            )
             .unwrap_err();
         assert!(matches!(error, crate::DuckLakeError::Conflict(_)));
         assert_eq!(

@@ -25,9 +25,9 @@ use uuid::Uuid;
 use crate::Result;
 use crate::metadata_provider::DuckLakeInlinedData;
 use crate::metadata_writer::{
-    ColumnDef, DataFileInfo, DeleteFileEntry, DeleteFileInfo, InlinedRowRef, MetadataWriter,
-    SnapshotCommitMetadata, StagedTableData, StagedTableWrite, TableTags, WriteMode, WriteResult,
-    WriteSetupResult, validate_delete_entries,
+    ColumnDef, CommitFences, DataFileInfo, DeleteFileEntry, DeleteFileInfo, InlinedRowRef,
+    MetadataWriter, SnapshotCommitMetadata, StagedTableData, StagedTableWrite, TableTags,
+    WriteMode, WriteResult, WriteSetupResult, validate_delete_entries,
 };
 use crate::parallel_encode::{EncodePool, EncodedRowGroup, RowGroupAppender, RowGroupQueue};
 use crate::path_resolver::{join_paths, parse_object_store_url};
@@ -1049,6 +1049,7 @@ pub struct DuckLakeWriteTransaction<'a> {
     writes: Vec<PreparedTableWrite>,
     commit_metadata: SnapshotCommitMetadata,
     expected_base_snapshot_id: Option<i64>,
+    fences: CommitFences,
     /// Objects handed to a staging call that was refused and could not remove
     /// them itself: removed with the staged ones when the transaction aborts or
     /// fails, and after it commits.
@@ -1185,6 +1186,7 @@ impl DuckLakeTableWriter {
             writes: Vec::new(),
             commit_metadata: SnapshotCommitMetadata::default(),
             expected_base_snapshot_id: None,
+            fences: CommitFences::new(),
             unstaged: Vec::new(),
         }
     }
@@ -3874,6 +3876,15 @@ impl DuckLakeWriteTransaction<'_> {
         self
     }
 
+    /// Commits under `fences`: once per receipt, by a deadline
+    /// ([`CommitFences`]). A writer that does not check them refuses the commit
+    /// as [`Unsupported`](crate::DuckLakeError::Unsupported).
+    #[must_use]
+    pub const fn with_fences(mut self, fences: CommitFences) -> Self {
+        self.fences = fences;
+        self
+    }
+
     /// Stages one table write without committing catalog metadata.
     ///
     /// A table staged already joins these rows to its stage.
@@ -4271,6 +4282,32 @@ impl DuckLakeWriteTransaction<'_> {
         self.add_stage(prepared).map_err(|(error, _)| error)
     }
 
+    /// Stages a condition on the live table `table_id`, named
+    /// `schema_name.table_name`, which the commit reads and does not write: the
+    /// commit is refused as [`Conflict`](crate::DuckLakeError::Conflict) when a
+    /// snapshot after its expected base snapshot
+    /// ([`TableWriteOptions::with_expected_base_snapshot_id`]) moved the table,
+    /// changing its rows, files or columns, or renaming, dropping or creating
+    /// it. The stage writes nothing and moves no table head. A stage of the
+    /// table, staged before or after, takes its place, held to the same base.
+    ///
+    /// The commit is refused as
+    /// [`InvalidConfig`](crate::DuckLakeError::InvalidConfig) without an
+    /// expected base, or when no stage writes rows or a tag, and as
+    /// [`TableNotFound`](crate::DuckLakeError::TableNotFound) when the table is
+    /// not live under that name. Only the single-catalog PostgreSQL writer
+    /// commits it; the others refuse it as
+    /// [`Unsupported`](crate::DuckLakeError::Unsupported).
+    pub fn stage_unchanged(
+        &mut self,
+        schema_name: &str,
+        table_name: &str,
+        table_id: i64,
+    ) -> Result<()> {
+        let prepared = Self::no_rows_stage(schema_name, table_name, table_id);
+        self.add_stage(prepared).map_err(|(error, _)| error)
+    }
+
     /// A stage of the live table `table_id`, named `schema_name.table_name`,
     /// that writes no rows ([`StagedTableWrite::writes_no_rows`]) and holds no
     /// condition yet.
@@ -4639,6 +4676,7 @@ impl DuckLakeWriteTransaction<'_> {
                     &writes,
                     &self.commit_metadata,
                     self.expected_base_snapshot_id,
+                    &self.fences,
                 )
             });
             let e = match committed {
@@ -7085,6 +7123,7 @@ impl TableWriteSession {
                 std::slice::from_ref(&write),
                 &self.commit_metadata,
                 self.expected_base_snapshot_id,
+                &CommitFences::new(),
             )
         });
         let committed = match committed {

@@ -152,6 +152,27 @@ pub enum DuckLakeError {
     #[error("Write conflict: {0}")]
     Conflict(String),
 
+    /// A commit made once since a snapshot
+    /// ([`CommitFences::with_once_since`](crate::CommitFences::with_once_since))
+    /// found its receipt committed at `snapshot_id`, after that snapshot, so
+    /// nothing was committed.
+    #[cfg(feature = "write-postgres")]
+    #[error("Receipt already committed at snapshot {snapshot_id}")]
+    ReceiptCommitted {
+        snapshot_id: i64,
+    },
+
+    /// A commit's deadline
+    /// ([`CommitFences::with_apply_until`](crate::CommitFences::with_apply_until))
+    /// had passed by the catalog database's clock, which read `now`, so nothing
+    /// was committed.
+    #[cfg(feature = "write-postgres")]
+    #[error("Commit deadline {deadline} passed at {now}")]
+    DeadlinePassed {
+        deadline: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    },
+
     /// A read of the keys a snapshot changed
     /// ([`DuckLakeTable::changed_keys`](crate::DuckLakeTable::changed_keys)) counted more
     /// work than its budget, so it stopped there and returned no key. What it counts is

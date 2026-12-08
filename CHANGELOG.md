@@ -71,6 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TableTags` and `DuckLakeWriteTransaction::stage_tags`: a single-catalog PostgreSQL commit checks
   the table tags a stage expects and writes the tags it stages, in the catalog transaction that
   commits its rows; a commit that writes no rows and no tag is refused.
+- `LakePool::lock_tables` takes several tables' write locks on one connection, each once, in
+  the order of their lock keys.
+- `DuckLakeWriteTransaction::stage_unchanged` conditions a single-catalog PostgreSQL commit on
+  a table it does not write: a table moved since the expected base refuses it as `Conflict`.
+- `CommitFences`, through `DuckLakeWriteTransaction::with_fences`: a single-catalog PostgreSQL
+  commit made once per receipt since a snapshot, and refused past a deadline by its clock.
 
 ### Deprecated
 
@@ -129,6 +135,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GlobalColumnStat::has_extra_stats` becomes `extra_stats`, the row's text.
 - **BREAKING**: `StagedTableWrite` gains `tags`; the other writers refuse a stage with tags as
   `Unsupported`.
+- **BREAKING**: `DuckLakeError` gains `ReceiptCommitted` and `DeadlinePassed`, with the
+  `write-postgres` feature; add arms to exhaustive matches.
+- **BREAKING**: `LakePool::lock_tables` replaces `lock_table`; pass the one table as a list.
+- **BREAKING** for `MetadataWriter` implementors and callers: `commit_multi_table` takes
+  `&CommitFences`; pass `&CommitFences::new()`, and refuse fences a writer does not check.
 
 ### Fixed
 

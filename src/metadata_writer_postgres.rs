@@ -7518,13 +7518,14 @@ impl MetadataWriter for PostgresMetadataWriter {
         writes: &[StagedTableWrite],
         commit_metadata: &SnapshotCommitMetadata,
         expected_base_snapshot_id: Option<i64>,
+        fences: &crate::metadata_writer::CommitFences,
     ) -> Result<MultiTableCommit> {
         if writes.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
                 "commit_multi_table requires at least one table stage".to_string(),
             ));
         }
-        crate::metadata_writer::refuse_table_tags(writes)?;
+        crate::metadata_writer::refuse_conditions(writes, fences)?;
         let table_ids = writes
             .iter()
             .map(|write| write.table_id)

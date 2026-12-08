@@ -4732,6 +4732,21 @@ pub(crate) fn refuse_table_tags(writes: &[StagedTableWrite]) -> Result<()> {
     Ok(())
 }
 
+/// Refuses `writes` when every stage writes no rows and none writes a tag: the
+/// commit would make a snapshot that records no change, yet still moves the
+/// catalog's newest snapshot.
+pub(crate) fn refuse_empty_commit(writes: &[StagedTableWrite]) -> Result<()> {
+    if writes
+        .iter()
+        .all(|write| write.writes_no_rows() && write.tags.written.is_empty())
+    {
+        return Err(DuckLakeError::InvalidConfig(
+            "commit_multi_table requires a stage that writes rows or a tag".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// One table's staged changes in a multi-table write.
 #[derive(Debug, Clone)]
 pub struct StagedTableWrite {

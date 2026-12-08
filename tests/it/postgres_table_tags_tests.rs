@@ -16,7 +16,8 @@ use testcontainers_modules::postgres::Postgres;
 use datafusion_ducklake::metadata_writer::{MetadataWriter, WriteMode};
 use datafusion_ducklake::{
     DuckLakeError, DuckLakeTableWriter, LakePool, MetadataProvider, PostgresMetadataProvider,
-    PostgresSingleCatalogMetadataWriter, TableTags, TagObjectType, TagTarget, TagValue,
+    PostgresSingleCatalogMetadataWriter, TableTags, TableWriteOptions, TagObjectType, TagTarget,
+    TagValue,
 };
 
 const LAKE: &str = "lake";
@@ -110,6 +111,21 @@ async fn head(pool: &PgPool) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+/// How many tag rows the catalog holds of `KEY`, live or ended: a commit that wrote none
+/// leaves none, whatever snapshot is read.
+async fn tag_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM lake.ducklake_tag WHERE key = $1")
+        .bind(KEY)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The single-catalog writer of `pool`'s lake.
+fn catalog_writer(pool: &PgPool) -> PostgresSingleCatalogMetadataWriter {
+    PostgresSingleCatalogMetadataWriter::from_lake(LakePool::in_schema(pool.clone(), LAKE))
 }
 
 /// `changes_made` and `schema_version` of `snapshot`.
@@ -213,7 +229,7 @@ async fn a_refused_expectation_commits_nothing() {
 
     assert!(matches!(refused, DuckLakeError::Conflict(_)), "{refused}");
     assert_eq!(head(&pool).await, before, "no snapshot");
-    assert_eq!(tag(&pool, table, before), None);
+    assert_eq!(tag_rows(&pool).await, 0, "no tag written");
     assert_eq!(data_files(&pool).await, files, "no data file registered");
     assert_eq!(
         parquet_files(data.path()),
@@ -332,7 +348,7 @@ async fn tags_of_two_tables_commit_in_one_snapshot_or_none() {
         DuckLakeError::Conflict(_)
     ));
     assert_eq!(head(&pool).await, before);
-    assert_eq!(tag(&pool, t, before), None, "no table's tag written");
+    assert_eq!(tag_rows(&pool).await, 0, "no table's tag written");
 
     let mut both = writer.transaction();
     both.stage_tags("main", "t", t, writes(value("a"))).unwrap();
@@ -388,7 +404,7 @@ async fn tags_name_the_live_table_by_id_and_name() {
     let (pool, _container) = database().await.unwrap();
     let data = TempDir::new().unwrap();
     let writer = table_writer(&pool, &data).await;
-    let table = seed(&writer, &pool, "t").await;
+    seed(&writer, &pool, "t").await;
     let other = seed(&writer, &pool, "u").await;
     let before = head(&pool).await;
 
@@ -403,8 +419,145 @@ async fn tags_name_the_live_table_by_id_and_name() {
         "{refused}"
     );
     assert_eq!(head(&pool).await, before);
-    assert_eq!(tag(&pool, table, before), None);
-    assert_eq!(tag(&pool, other, before), None);
+    assert_eq!(tag_rows(&pool).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_tags_only_commit_refuses_a_table_changed_since_its_base() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data).await;
+    let table = seed(&writer, &pool, "t").await;
+    let base = head(&pool).await;
+    writer
+        .append_table("main", "t", &[batch(2..=2)])
+        .await
+        .unwrap();
+    let before = head(&pool).await;
+
+    let options = TableWriteOptions::new().with_expected_base_snapshot_id(base);
+    let mut transaction = writer.transaction().with_options(&options);
+    transaction
+        .stage_tags("main", "t", table, writes(value("a")))
+        .unwrap();
+    let refused = transaction.commit().await.unwrap_err();
+
+    assert!(matches!(refused, DuckLakeError::Conflict(_)), "{refused}");
+    assert_eq!(head(&pool).await, before, "no snapshot");
+    assert_eq!(tag_rows(&pool).await, 0);
+
+    // At the table's current base, the same tags commit.
+    let options = TableWriteOptions::new().with_expected_base_snapshot_id(before);
+    let mut transaction = writer.transaction().with_options(&options);
+    transaction
+        .stage_tags("main", "t", table, writes(value("a")))
+        .unwrap();
+    let snapshot = transaction.commit().await.unwrap()[0].snapshot_id;
+    assert_eq!(
+        tag(&pool, table, snapshot),
+        Some((Some("a".into()), snapshot))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn ending_a_tag_that_is_not_there_records_no_change() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data).await;
+    let table = seed(&writer, &pool, "t").await;
+    let before = head(&pool).await;
+
+    let mut transaction = writer.transaction();
+    transaction
+        .stage_tags("main", "t", table, writes(TagValue::Absent))
+        .unwrap();
+    let snapshot = transaction.commit().await.unwrap()[0].snapshot_id;
+
+    let altered: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT changes_made FROM lake.ducklake_snapshot_changes WHERE snapshot_id = $1",
+    )
+    .bind(snapshot)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(altered.flatten(), None, "no change recorded");
+    let version: i64 = sqlx::query_scalar(
+        "SELECT schema_version FROM lake.ducklake_snapshot WHERE snapshot_id = $1",
+    )
+    .bind(snapshot)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(version, recorded(&pool, before).await.1, "no schema change");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn an_absent_expectation_refuses_a_live_null_tag() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data).await;
+    let table = seed(&writer, &pool, "t").await;
+    let catalog = catalog_writer(&pool);
+    tokio::task::spawn_blocking(move || {
+        catalog
+            .set_tag(
+                TagTarget::Object {
+                    object_type: TagObjectType::Table,
+                    object_id: table,
+                },
+                KEY,
+                None,
+            )
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let before = head(&pool).await;
+
+    let mut transaction = writer.transaction();
+    let claim = TableTags::default()
+        .expect(KEY, TagValue::Absent)
+        .unwrap()
+        .write(KEY, value("a"))
+        .unwrap();
+    transaction.stage_tags("main", "t", table, claim).unwrap();
+    let refused = transaction.commit().await.unwrap_err();
+
+    assert!(matches!(refused, DuckLakeError::Conflict(_)), "{refused}");
+    assert_eq!(head(&pool).await, before);
+    assert_eq!(tag(&pool, table, before), Some((None, before)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn one_table_staged_under_two_names_is_refused() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data).await;
+    let table = seed(&writer, &pool, "t").await;
+
+    let mut transaction = writer.transaction();
+    transaction
+        .stage_tags("main", "t", table, writes(value("a")))
+        .unwrap();
+    let refused = transaction
+        .stage_tags(
+            "main",
+            "u",
+            table,
+            TableTags::default()
+                .write("geospatial.other", value("b"))
+                .unwrap(),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(refused, DuckLakeError::TableNotFound(_)),
+        "{refused}"
+    );
 }
 
 /// Paths of the live data files of `main.t`, in id order.

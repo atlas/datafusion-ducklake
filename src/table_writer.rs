@@ -3184,6 +3184,24 @@ impl DuckLakeWriteTransaction<'_> {
         if let Err(error) = tags.join(prepared.write.tags.clone()) {
             return refuse(self, error, prepared);
         }
+        // A stage that writes no rows names its table by id and name, and both
+        // must be the table's.
+        let joined = &self.writes[existing].write;
+        if joined.table_id == prepared.write.table_id
+            && (joined.writes_no_rows() || prepared.write.writes_no_rows())
+            && (joined.schema_name != prepared.write.schema_name
+                || joined.table_name != prepared.write.table_name)
+        {
+            let error = crate::DuckLakeError::TableNotFound(format!(
+                "{}.{} and {}.{} are both staged as table {}",
+                joined.schema_name,
+                joined.table_name,
+                prepared.write.schema_name,
+                prepared.write.table_name,
+                prepared.write.table_id
+            ));
+            return refuse(self, error, prepared);
+        }
         // A stage that writes no rows joins any stage of its table, and any
         // stage joins one, keeping its own base and columns.
         let staged = &mut self.writes[existing];

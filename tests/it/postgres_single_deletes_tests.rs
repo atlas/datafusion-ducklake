@@ -430,40 +430,98 @@ async fn a_table_lock_holds_the_tables_other_writers_off() {
     let other_lake = LakePool::in_schema(pool.clone(), "other");
     let wait = std::time::Duration::from_millis(300);
 
-    let held = lake.lock_table("main.t").await.unwrap();
+    let held = lake.lock_tables(["main.t"]).await.unwrap();
     // Another table, and the same table in another lake, are not held.
-    lake.lock_table("main.u")
+    lake.lock_tables(["main.u"])
         .await
         .unwrap()
         .release()
         .await
         .unwrap();
     other_lake
-        .lock_table("main.t")
+        .lock_tables(["main.t"])
         .await
         .unwrap()
         .release()
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(wait, lake.lock_table("main.t"))
+        tokio::time::timeout(wait, lake.lock_tables(["main.t"]))
             .await
             .is_err(),
         "a second holder took a held lock"
     );
 
     held.release().await.unwrap();
-    tokio::time::timeout(wait, lake.lock_table("main.t"))
+    tokio::time::timeout(wait, lake.lock_tables(["main.t"]))
         .await
         .expect("the released lock is free")
         .unwrap();
 
     // A dropped lock is released as well.
-    drop(lake.lock_table("main.v").await.unwrap());
-    tokio::time::timeout(std::time::Duration::from_secs(5), lake.lock_table("main.v"))
-        .await
-        .expect("the dropped lock is free")
-        .unwrap();
+    drop(lake.lock_tables(["main.v"]).await.unwrap());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        lake.lock_tables(["main.v"]),
+    )
+    .await
+    .expect("the dropped lock is free")
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn lock_tables_takes_each_key_once_in_order() {
+    let (pool, _container) = database().await.unwrap();
+    let lake = LakePool::in_schema(pool.clone(), LAKE);
+    let names = ["main.u", "main.t", "main.w", "main.t", "main.u"];
+    let mut expected: Vec<(i32, i32)> =
+        sqlx::query_as("SELECT hashtext($1), hashtext(name) FROM unnest($2::text[]) name")
+            .bind(lake.schema().unwrap())
+            .bind(&names[..])
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(expected.len(), 3, "three tables");
+
+    let held = lake.lock_tables(names).await.unwrap();
+    assert_eq!(held.keys(), expected, "each key once, by the key itself");
+    let advisory: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(advisory, 3, "one lock per key");
+    held.release().await.unwrap();
+
+    // Lockers of overlapping tables named in opposite orders take them in one
+    // order, so none waits on another in a cycle; PostgreSQL would refuse one.
+    let forward = ["main.a", "main.b", "main.c"];
+    let backward = ["main.c", "main.b", "main.a"];
+    let rounds = (0..20).map(|round| {
+        let lake = lake.clone();
+        async move {
+            let names = if round % 2 == 0 {
+                forward
+            } else {
+                backward
+            };
+            let lock = lake.lock_tables(names).await?;
+            tokio::task::yield_now().await;
+            lock.release().await
+        }
+    });
+    let finished = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        futures::future::join_all(rounds),
+    )
+    .await
+    .expect("every locker finished");
+    for round in finished {
+        round.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

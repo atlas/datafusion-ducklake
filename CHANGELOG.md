@@ -184,6 +184,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A synchronous catalog call under a `current_thread` runtime completes when its future yields
+  to the scheduler, as sqlx does during a SCRAM login. Before, the yield's wake went to the
+  runtime the call blocked, so a call whose pool opened a connection to a server checking
+  passwords with SCRAM (PostgreSQL 14 and later) waited out the pool's acquire timeout and
+  failed with `PoolTimedOut`.
 - Rows of a table with a `GEOMETRY` column, nested ones included, are written to Parquet and
   never inlined, and such a table gets no inlined data table, as in official DuckLake.
 - A write session whose commit fails with nothing committed removes the data and delete

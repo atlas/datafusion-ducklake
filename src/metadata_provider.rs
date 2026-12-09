@@ -3288,11 +3288,12 @@ impl Drop for CatalogCall {
 /// Awaits a catalog future from a synchronous [`MetadataProvider`] method.
 ///
 /// Works the same under a `current_thread` runtime, a `multi_thread` one, and
-/// on a thread with no runtime at all: the future is driven here, against the
-/// driver [`catalog_runtime`] owns.
+/// on a thread with no runtime at all: the future is driven by parking a thread
+/// outside the caller's scheduler, against the driver [`catalog_runtime`] owns.
 pub(crate) fn block_on<F, T>(f: F) -> T
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
 {
     // A provider method reached from inside another one has nothing left to
     // hand off — the outer call already left the caller's runtime — and
@@ -3312,15 +3313,6 @@ where
         return park_until_ready(f);
     }
 
-    // Hand this worker's queue to another thread for as long as it blocks, so
-    // the embedder's other tasks keep running. Only a multi-threaded runtime
-    // can do that — `block_in_place` panics under a `current_thread` runtime —
-    // and it is an optimisation, not what makes the call complete: the future
-    // below is driven either way.
-    let hand_off_worker = matches!(
-        tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
-    );
     let drive = || {
         let _nested = CatalogCall::enter();
         // Sockets, timers and tasks the future creates bind to the catalog
@@ -3329,10 +3321,22 @@ where
         let _catalog = catalog_runtime().enter();
         park_until_ready(f)
     };
-    if hand_off_worker {
-        tokio::task::block_in_place(drive)
-    } else {
-        drive()
+    // A wake the future defers to the scheduler it is polled under, as
+    // `tokio::task::yield_now` does, is delivered when that scheduler next
+    // runs, which a scheduler whose thread this call blocks never does. So the
+    // future is polled outside the caller's scheduler. On a multi-threaded
+    // runtime `block_in_place` gives this worker's queue to another thread,
+    // keeping the embedder's other tasks running, and leaves this thread
+    // without a scheduler. A `current_thread` runtime has no thread to give its
+    // queue to (`block_in_place` panics there), so the future is driven on a
+    // thread of its own.
+    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(drive),
+        Ok(_) => std::thread::scope(|scope| match scope.spawn(drive).join() {
+            Ok(output) => output,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }),
+        Err(_) => drive(),
     }
 }
 
@@ -3451,6 +3455,42 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(runtime.block_on(async { nested() }), 42);
+        }
+
+        /// A catalog future that yields, called under a `current_thread` runtime.
+        ///
+        /// `tokio::task::yield_now` leaves its wake with the scheduler of the
+        /// thread it is polled on, to deliver when that scheduler next runs. A
+        /// call that blocks the thread of a `current_thread` runtime blocks the
+        /// only thread that scheduler has, so a future polled there would never
+        /// be woken. sqlx yields like this during a SCRAM login, which a pool
+        /// opening a connection inside a catalog call runs.
+        #[test]
+        fn a_yield_completes_under_a_current_thread_runtime() {
+            let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("current-thread-yield".to_string())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let answer = runtime.block_on(async {
+                        block_on(async {
+                            tokio::task::yield_now().await;
+                            42
+                        })
+                    });
+                    let _ = finished_tx.send(answer);
+                })
+                .unwrap();
+
+            // Enforced from this thread, because the call under test is one
+            // that never returns.
+            let answer = finished_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the call never returned: its yield woke the runtime it blocked");
+            assert_eq!(answer, 42);
         }
 
         #[test]

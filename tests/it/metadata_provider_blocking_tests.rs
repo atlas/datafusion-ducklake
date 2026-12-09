@@ -244,6 +244,79 @@ fn a_postgres_scan_runs_under_a_current_thread_runtime() {
     assert_eq!(rows, FIXTURE_ROWS);
 }
 
+/// A catalog call that has to log in again, on a `current_thread` runtime.
+///
+/// PostgreSQL 14 and later check a password with SCRAM, and sqlx yields to the
+/// scheduler every few rounds of the key derivation that login runs. Once the
+/// server has closed the pool's only connection, the next catalog call opens
+/// another inside its own future, so the login, and its yields, run inside the
+/// call. A yield polled on the thread the call blocks would leave its wake with
+/// that blocked runtime, and the call would wait out the pool's acquire timeout.
+#[cfg(feature = "write-postgres")]
+#[test]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+fn a_scram_login_inside_a_catalog_call_completes_under_a_current_thread_runtime() {
+    // A runtime of its own for the fixture, so the container outlives the
+    // runtime the call runs on and is torn down however the test ends.
+    let fixture_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let temp_dir = TempDir::new().unwrap();
+    let (container, conn_str) = fixture_runtime.block_on(postgres_fixture(&temp_dir));
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("current-thread-login".to_string())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let settings = runtime.block_on(async move {
+                use sqlx::Connection;
+
+                let provider = datafusion_ducklake::PostgresMetadataProvider::new(&conn_str)
+                    .await
+                    .unwrap();
+
+                let mut admin = sqlx::PgConnection::connect(&conn_str).await.unwrap();
+                let login: String = sqlx::query_scalar("SELECT system_user")
+                    .fetch_one(&mut admin)
+                    .await
+                    .unwrap();
+                assert!(
+                    login.starts_with("scram-sha-256:"),
+                    "logged in with {login}"
+                );
+                let closed: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 10000)) \
+                     FROM pg_stat_activity \
+                     WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+                )
+                .fetch_one(&mut admin)
+                .await
+                .unwrap();
+                assert!(closed >= 1, "the server closes the pool's connection");
+
+                provider.get_metadata_settings(None, None)
+            });
+            let _ = tx.send(settings);
+        })
+        .unwrap();
+
+    // Enforced from this thread for the reason the tests above give, and set
+    // well clear of the pool's thirty-second acquire timeout.
+    let outcome = rx.recv_timeout(Duration::from_secs(120));
+    fixture_runtime.block_on(async move { drop(container) });
+
+    let settings = outcome
+        .expect("the catalog call never returned")
+        .expect("the catalog call logged in again and read the settings");
+    assert!(settings.contains_key("version"), "{settings:?}");
+}
+
 /// A MySQL catalog opened, and then read, on a `current_thread` runtime.
 ///
 /// The PostgreSQL case above pins the class; this pins that MySQL is in it.
@@ -436,7 +509,8 @@ fn a_provider_call_runs_off_the_runtime() {
 
 /// Starts a PostgreSQL container and publishes the fixture into a catalog on
 /// it, returning the container — which owns it for as long as it is held — and
-/// its connection string.
+/// its connection string. The server checks passwords with SCRAM, as
+/// PostgreSQL 14 and later do by default.
 #[cfg(feature = "write-postgres")]
 async fn postgres_fixture(
     temp_dir: &TempDir,
@@ -444,12 +518,17 @@ async fn postgres_fixture(
     testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>,
     String,
 ) {
+    use testcontainers::ImageExt;
     use testcontainers::runners::AsyncRunner;
     use testcontainers_modules::postgres::Postgres;
 
     use datafusion_ducklake::PostgresSingleCatalogMetadataWriter;
 
-    let container = Postgres::default().start().await.unwrap();
+    let container = Postgres::default()
+        .with_tag("16-alpine")
+        .start()
+        .await
+        .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let conn_str = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
 

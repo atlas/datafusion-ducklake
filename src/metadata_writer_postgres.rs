@@ -3986,20 +3986,21 @@ pub(crate) fn with_postgres_commit_lock(
     identity: &str,
     operation: Box<dyn FnOnce() -> Result<()> + '_>,
 ) -> Result<()> {
-    block_on(async {
+    let tx = block_on(async {
         let mut tx = pool.begin_catalog().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(identity)
             .execute(&mut *tx)
             .await?;
-        let result = operation();
-        let unlock = tx.rollback().await;
-        match (result, unlock) {
-            (Err(e), _) => Err(e),
-            (Ok(()), Ok(())) => Ok(()),
-            (Ok(()), Err(e)) => Err(e.into()),
-        }
-    })
+        Ok::<_, crate::DuckLakeError>(tx)
+    })?;
+    let result = operation();
+    let unlock = block_on(tx.rollback());
+    match (result, unlock) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) => Err(e.into()),
+    }
 }
 
 impl MetadataWriter for PostgresMetadataWriter {

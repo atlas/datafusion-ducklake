@@ -77,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a table it does not write: a table moved since the expected base refuses it as `Conflict`.
 - `CommitFences`, through `DuckLakeWriteTransaction::with_fences`: a single-catalog PostgreSQL
   commit made once per receipt since a snapshot, and refused past a deadline by its clock.
+- `PostgresSingleCatalogMetadataWriter::drop_table_expecting` drops a table only while its tags
+  hold what the drop expects, refusing it as `Conflict` otherwise.
 
 ### Deprecated
 

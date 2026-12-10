@@ -32,11 +32,11 @@ use crate::metadata_provider::{TagObjectType, TagTarget};
 use crate::metadata_writer::{
     ColumnDef, CommitFences, CommitIds, ConflictScope, DataFileInfo, DeleteFileEntry,
     ExistingCatalogColumn, InlinedRowRef, MetadataWriter, MultiTableCommit, ReservedTables,
-    SnapshotCommitMetadata, StagedTableData, StagedTableWrite, StoredTablePaths, TagValue,
-    WriteMode, WriteSetupResult, assign_column_ids, catalog_column_defs, catalog_column_type_equal,
-    catalog_column_type_requires_migration, catalog_columns_differ, quote_snapshot_name,
-    quote_snapshot_table, snapshot_has_change, staged_table_write_changes, table_write_changes,
-    tag_change, top_level_column_ids, validate_name,
+    SnapshotCommitMetadata, StagedTableData, StagedTableWrite, StoredTablePaths, TableTags,
+    TagValue, WriteMode, WriteSetupResult, assign_column_ids, catalog_column_defs,
+    catalog_column_type_equal, catalog_column_type_requires_migration, catalog_columns_differ,
+    quote_snapshot_name, quote_snapshot_table, snapshot_has_change, staged_table_write_changes,
+    table_write_changes, tag_change, top_level_column_ids, validate_name,
 };
 use crate::metadata_writer::{
     InlinedFlushTable, LEGACY_CATALOG_ID_COUNTERS, ReservedTableId, inlined_flush_changes,
@@ -535,6 +535,27 @@ impl PostgresSingleCatalogMetadataWriter {
     /// Run on the catalog runtime, like every other use of the pool. Only rows
     /// change, so a login that may only change rows can drop a table.
     pub async fn drop_table(&self, schema_name: &str, table_name: &str) -> Result<bool> {
+        self.drop_table_expecting(schema_name, table_name, TableTags::default())
+            .await
+    }
+
+    /// Drops a live table as [`Self::drop_table`] does, provided its tags hold what
+    /// `tags` expects, checked in the drop's transaction, under the snapshot counter's
+    /// lock every commit takes: a tag holding another value refuses the drop as
+    /// [`Conflict`](crate::DuckLakeError::Conflict), and nothing is dropped. `tags`
+    /// only checks; one that writes a tag is
+    /// [`InvalidConfig`](crate::DuckLakeError::InvalidConfig).
+    pub async fn drop_table_expecting(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        tags: TableTags,
+    ) -> Result<bool> {
+        if !tags.written.is_empty() {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "a drop writes no tag".into(),
+            ));
+        }
         validate_name(schema_name, "Schema")?;
         validate_name(table_name, "Table")?;
         let pool = self.pool.clone();
@@ -569,6 +590,7 @@ impl PostgresSingleCatalogMetadataWriter {
             else {
                 return Ok(false);
             };
+            check_table_tags(&mut tx, table_id, &tags.expected).await?;
             // A drop is DDL. Like upstream `DropTables`, it records no
             // `ducklake_schema_versions` row: the table has no live schema afterward.
             bump_schema_version(&mut tx, drop_snapshot).await?;

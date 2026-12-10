@@ -2100,7 +2100,9 @@ async fn record_table_changes(
     } else if altered {
         changes.push(format!("altered_table:{table_id}"));
     }
-    changes.push(write_changes.to_string());
+    if !write_changes.is_empty() {
+        changes.push(write_changes.to_string());
+    }
     record_snapshot_changes(tx, snapshot_id, &changes.join(","), commit_metadata).await
 }
 
@@ -2607,6 +2609,219 @@ async fn finalize_table_snapshot(
     })
 }
 
+/// Checks the column changes `changes` of `write` against the table's live
+/// columns, returning the ids of the columns they end, each with every column
+/// nested in it. The live columns must be those the stage read: the ones it
+/// keeps, as `write.columns` and `write.column_ids` hold them, and the ones it
+/// ends. Otherwise, or when the table was dropped, the commit is refused as a
+/// [`Conflict`](crate::DuckLakeError::Conflict). A column of the live
+/// partition key is not ended, as official refuses to drop one.
+async fn validate_altered_table(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    write: &StagedTableWrite,
+    changes: &crate::metadata_writer::ColumnChanges,
+) -> Result<Vec<i64>> {
+    use std::collections::HashMap;
+
+    let ended: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT end_snapshot FROM ducklake_table WHERE table_id = $1")
+            .bind(write.table_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if !matches!(ended, Some(None)) {
+        return Err(crate::DuckLakeError::Conflict(format!(
+            "table {} whose columns are changed is not live",
+            write.table_id
+        )));
+    }
+    let conflict = || {
+        crate::DuckLakeError::Conflict(format!(
+            "the columns of table {} changed after its column changes were staged",
+            write.table_id
+        ))
+    };
+    let ended_roots: Vec<i64> = sqlx::query_scalar(
+        "SELECT column_id FROM ducklake_column
+         WHERE table_id = $1 AND end_snapshot IS NULL AND parent_column IS NULL
+           AND column_name = ANY($2)",
+    )
+    .bind(write.table_id)
+    .bind(&changes.ended)
+    .fetch_all(&mut **tx)
+    .await?;
+    if ended_roots.len() != changes.ended.len() {
+        return Err(conflict());
+    }
+    let ended: Vec<i64> = sqlx::query_scalar(
+        "WITH RECURSIVE ended(column_id) AS (
+             SELECT unnest($2::BIGINT[])
+             UNION ALL
+             SELECT c.column_id FROM ducklake_column c
+             JOIN ended e ON c.parent_column = e.column_id
+             WHERE c.table_id = $1 AND c.end_snapshot IS NULL
+         )
+         SELECT column_id FROM ended",
+    )
+    .bind(write.table_id)
+    .bind(&ended_roots)
+    .fetch_all(&mut **tx)
+    .await?;
+    let keyed: Option<String> = sqlx::query_scalar(
+        "SELECT c.column_name FROM ducklake_partition_column p
+         JOIN ducklake_partition_info i
+           ON i.partition_id = p.partition_id AND i.table_id = p.table_id
+         JOIN ducklake_column c
+           ON c.table_id = p.table_id AND c.column_id = p.column_id AND c.end_snapshot IS NULL
+         WHERE p.table_id = $1 AND i.end_snapshot IS NULL AND p.column_id = ANY($2)
+         LIMIT 1",
+    )
+    .bind(write.table_id)
+    .bind(&ended)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(name) = keyed {
+        return Err(crate::DuckLakeError::InvalidConfig(format!(
+            "column '{name}' of table {} is a partition key and is not ended",
+            write.table_id
+        )));
+    }
+
+    // The columns the stage keeps: every staged column but the added ones and
+    // the columns nested in them.
+    let proposed = catalog_column_defs(&write.columns)?;
+    if proposed.len() != write.column_ids.len() {
+        return Err(crate::DuckLakeError::Internal(format!(
+            "column_ids has {} entries for {} catalog column nodes",
+            write.column_ids.len(),
+            proposed.len()
+        )));
+    }
+    let mut kept = HashMap::new();
+    let mut added = vec![false; proposed.len()];
+    for (index, column) in proposed.iter().enumerate() {
+        added[index] = match column.parent_index {
+            Some(parent) => added[parent],
+            None => changes.added.contains(&column.name),
+        };
+        if !added[index] {
+            let parent = column.parent_index.map(|parent| write.column_ids[parent]);
+            kept.insert(write.column_ids[index], (column, parent));
+        }
+    }
+    let live = sqlx::query(
+        "SELECT column_id, column_name, column_type, nulls_allowed, parent_column
+         FROM ducklake_column
+         WHERE table_id = $1 AND end_snapshot IS NULL AND NOT column_id = ANY($2)
+         ORDER BY column_order",
+    )
+    .bind(write.table_id)
+    .bind(&ended)
+    .fetch_all(&mut **tx)
+    .await?;
+    if live.len() != kept.len() {
+        return Err(conflict());
+    }
+    let mut existing = Vec::with_capacity(live.len());
+    for row in &live {
+        let column_id: i64 = row.try_get("column_id")?;
+        let column_type: String = row.try_get("column_type")?;
+        let nullable: Option<bool> = row.try_get("nulls_allowed")?;
+        let parent: Option<i64> = row.try_get("parent_column")?;
+        let Some((column, kept_parent)) = kept.get(&column_id) else {
+            return Err(conflict());
+        };
+        if !catalog_column_type_equal(&column_type, column)
+            || nullable.unwrap_or(true) != column.is_nullable
+            || parent != *kept_parent
+        {
+            return Err(conflict());
+        }
+        existing.push(ExistingCatalogColumn {
+            column_id,
+            name: row.try_get("column_name")?,
+            ducklake_type: column_type,
+            parent_column: parent,
+        });
+    }
+    crate::metadata_writer_postgres::reject_new_reserved_columns(
+        tx,
+        None,
+        write.table_id,
+        &existing,
+        &proposed,
+    )
+    .await?;
+    Ok(ended)
+}
+
+/// Makes the column changes of `write` at `snapshot_id`, as official's
+/// `ALTER TABLE` does: ends the columns in `ended`, and their tags, and adds
+/// each added column, the columns nested in it included, under the column id
+/// the stage reserved for it and ordered by it. The table gets a new schema
+/// version. `write.columns` then are the table's live columns.
+async fn alter_columns_at_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    snapshot_id: i64,
+    write: &StagedTableWrite,
+    ended: &[i64],
+) -> Result<()> {
+    let Some(changes) = &write.column_changes else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE ducklake_column SET end_snapshot = $1
+         WHERE table_id = $2 AND column_id = ANY($3) AND end_snapshot IS NULL",
+    )
+    .bind(snapshot_id)
+    .bind(write.table_id)
+    .bind(ended)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE ducklake_column_tag SET end_snapshot = $1
+         WHERE table_id = $2 AND column_id = ANY($3) AND end_snapshot IS NULL",
+    )
+    .bind(snapshot_id)
+    .bind(write.table_id)
+    .bind(ended)
+    .execute(&mut **tx)
+    .await?;
+    let proposed = catalog_column_defs(&write.columns)?;
+    let mut added = vec![false; proposed.len()];
+    for (index, column) in proposed.iter().enumerate() {
+        added[index] = match column.parent_index {
+            Some(parent) => added[parent],
+            None => changes.added.contains(&column.name),
+        };
+        if !added[index] {
+            continue;
+        }
+        let column_id = write.column_ids[index];
+        sqlx::query(
+            "INSERT INTO ducklake_column
+             (column_id, table_id, column_name, column_type, column_order,
+              nulls_allowed, parent_column, begin_snapshot, initial_default,
+              default_value, default_value_type, default_value_dialect)
+             VALUES ($1, $2, $3, $4, $1, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(column_id)
+        .bind(write.table_id)
+        .bind(&column.name)
+        .bind(&column.ducklake_type)
+        .bind(column.is_nullable)
+        .bind(column.parent_index.map(|parent| write.column_ids[parent]))
+        .bind(snapshot_id)
+        .bind(&column.initial_default)
+        .bind(&column.default_value)
+        .bind(&column.default_value_type)
+        .bind(&column.default_value_dialect)
+        .execute(&mut **tx)
+        .await?;
+    }
+    let schema_version = bump_schema_version(tx, snapshot_id).await?;
+    record_schema_version(tx, snapshot_id, schema_version, write.table_id).await
+}
+
 /// The ids of the live table a stage that writes no rows names, refused as
 /// [`TableNotFound`](crate::DuckLakeError::TableNotFound) unless its id is that
 /// of the live table of its name.
@@ -2834,6 +3049,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             }
             let mut had_data = Vec::with_capacity(writes.len());
             let mut no_rows = Vec::with_capacity(writes.len());
+            let mut ended_columns = Vec::with_capacity(writes.len());
             for write in writes {
                 check_table_tags(&mut tx, write.table_id, &write.tags.expected).await?;
                 if write.writes_no_rows() {
@@ -2844,12 +3060,22 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     }
                     no_rows.push(Some(live_named_table(&mut tx, write, snapshot_id).await?));
                     had_data.push((false, false));
+                    ended_columns.push(None);
                     continue;
                 }
                 no_rows.push(None);
                 // Official checks its conflicts first.
                 check_staged_conflicts(&mut tx, write, Some(snapshot_id)).await?;
-                validate_staged_table(&mut tx, write).await?;
+                match &write.column_changes {
+                    Some(changes) => {
+                        ended_columns
+                            .push(Some(validate_altered_table(&mut tx, write, changes).await?));
+                    },
+                    None => {
+                        validate_staged_table(&mut tx, write).await?;
+                        ended_columns.push(None);
+                    },
+                }
                 crate::metadata_writer::validate_row_mutation_stage(write)?;
                 if let Some(expected) = expected_base_snapshot_id {
                     detect_staged_conflict(
@@ -2878,10 +3104,13 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 had_data.push((files, inline));
             }
             let mut tables = Vec::with_capacity(writes.len());
-            for (write, no_rows) in writes.iter().zip(&no_rows) {
+            for ((write, no_rows), ended) in writes.iter().zip(&no_rows).zip(&ended_columns) {
                 if let Some(ids) = no_rows {
                     tables.push(*ids);
                     continue;
+                }
+                if let Some(ended) = ended {
+                    alter_columns_at_snapshot(&mut tx, snapshot_id, write, ended).await?;
                 }
                 tables.push(
                     finalize_table_snapshot(

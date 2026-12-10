@@ -2539,7 +2539,8 @@ impl CommitFences {
 }
 
 /// Refuses what only the single-catalog PostgreSQL writer commits: a stage
-/// that writes no rows or checks or writes a tag, and a commit's fences.
+/// that writes no rows, checks or writes a tag or changes columns, and a
+/// commit's fences.
 pub(crate) fn refuse_conditions(writes: &[StagedTableWrite], fences: &CommitFences) -> Result<()> {
     if writes.iter().any(|write| !write.tags.is_empty()) {
         return Err(DuckLakeError::Unsupported(
@@ -2549,6 +2550,11 @@ pub(crate) fn refuse_conditions(writes: &[StagedTableWrite], fences: &CommitFenc
     if writes.iter().any(StagedTableWrite::writes_no_rows) {
         return Err(DuckLakeError::Unsupported(
             "a stage that writes no rows is not supported by this metadata writer".to_string(),
+        ));
+    }
+    if writes.iter().any(|write| write.column_changes.is_some()) {
+        return Err(DuckLakeError::Unsupported(
+            "column changes in a commit are not supported by this metadata writer".to_string(),
         ));
     }
     if !fences.is_empty() {
@@ -2561,7 +2567,8 @@ pub(crate) fn refuse_conditions(writes: &[StagedTableWrite], fences: &CommitFenc
 
 /// Refuses a commit whose conditions cannot hold as written: a stage that
 /// writes no rows and checks no tag, which conditions nothing without the
-/// commit's expected base, and a receipt fence on a commit with no receipt.
+/// commit's expected base, a stage that changes columns without that base,
+/// and a receipt fence on a commit with no receipt.
 pub(crate) fn refuse_unfounded_conditions(
     writes: &[StagedTableWrite],
     commit_metadata: &SnapshotCommitMetadata,
@@ -2575,6 +2582,13 @@ pub(crate) fn refuse_unfounded_conditions(
     {
         return Err(DuckLakeError::InvalidConfig(
             "a table staged unchanged requires the commit's expected base snapshot".to_string(),
+        ));
+    }
+    if expected_base_snapshot_id.is_none()
+        && writes.iter().any(|write| write.column_changes.is_some())
+    {
+        return Err(DuckLakeError::InvalidConfig(
+            "column changes require the commit's expected base snapshot".to_string(),
         ));
     }
     if fences.once_since.is_some() && commit_metadata.extra_info().is_none() {
@@ -2634,6 +2648,20 @@ pub struct StagedTableWrite {
     pub(crate) inlined_flush: bool,
     /// Tags the commit checks and writes on the table.
     pub(crate) tags: TableTags,
+    /// Columns the stage adds to its table and ends on it, before its rows and
+    /// deletes; `columns` and `column_ids` are the table's after them.
+    pub(crate) column_changes: Option<ColumnChanges>,
+}
+
+/// The top-level columns one stage adds to its table and ends on it, by name,
+/// as DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them: an
+/// added column takes a new column id, an ended one gets an `end_snapshot`, and
+/// every other column keeps its id. Staged by
+/// [`DuckLakeWriteTransaction::stage_columns`](crate::DuckLakeWriteTransaction::stage_columns).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ColumnChanges {
+    pub(crate) added: Vec<String>,
+    pub(crate) ended: Vec<String>,
 }
 
 impl StagedTableWrite {

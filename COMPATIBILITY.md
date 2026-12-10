@@ -275,7 +275,10 @@ A comment bumps `schema_version` and records `altered_table` or `altered_view`, 
 DuckDB sessions see it.
 
 Maintenance and `DROP TABLE` are driven through the Rust API (`maintenance` module and
-`MetadataWriter`), not SQL DDL.
+`MetadataWriter`), not SQL DDL. So are a table's column changes on single-catalog PostgreSQL:
+`DuckLakeWriteTransaction::stage_columns` adds nullable columns and ends columns as DuckLake's
+`ADD COLUMN` and `DROP COLUMN` record them, committed with the table's rows and deletes in one
+snapshot.
 
 ### Parquet writer defaults
 

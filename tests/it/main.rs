@@ -85,6 +85,7 @@ mod positional_delete_oracle_postgres_tests;
 mod positional_delete_oracle_tests;
 mod positional_delete_tests;
 mod positional_pushdown_tests;
+mod postgres_alter_columns_tests;
 mod postgres_change_keys_tests;
 mod postgres_chunked_stage_tests;
 mod postgres_commit_fences_tests;

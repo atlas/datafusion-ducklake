@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commit made once per receipt since a snapshot, and refused past a deadline by its clock.
 - `LakePool::lock_tables` takes several tables' write locks on one connection, each once, in
   the order of their lock keys.
+- `DuckLakeWriteTransaction::stage_columns` adds nullable columns to a table and ends columns
+  of it as DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them: an added
+  column takes a new column id and every other column keeps its id. The single-catalog
+  PostgreSQL writer commits the changes with the table's rows and deletes in one snapshot,
+  against the commit's expected base snapshot; the other writers refuse them as `Unsupported`.
 
 ### Changed
 
@@ -184,6 +189,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A write to a table on the single-catalog PostgreSQL writer that changes no column leaves
+  each column's `column_order` as it is, so a table altered by DuckDB keeps its order values.
 - A synchronous catalog call under a `current_thread` runtime completes when its future yields
   to the scheduler, as sqlx does during a SCRAM login. Before, the yield's wake went to the
   runtime the call blocked, so a call whose pool opened a connection to a server checking

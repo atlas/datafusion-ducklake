@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::Result;
 use crate::metadata_provider::DuckLakeInlinedData;
+use crate::metadata_writer::{ColumnChanges, catalog_column_defs, top_level_column_ids};
 use crate::metadata_writer::{
     ColumnDef, CommitFences, DataFileInfo, DeleteFileEntry, DeleteFileInfo, InlinedRowRef,
     MetadataWriter, SnapshotCommitMetadata, StagedTableData, StagedTableWrite, TableTags,
@@ -552,6 +553,42 @@ impl std::fmt::Debug for DeleteFilePositionsRef<'_> {
     }
 }
 
+/// A table whose columns a stage of a transaction changes, with its columns
+/// and their field ids after the change.
+#[derive(Debug)]
+struct AlteredTable {
+    schema_name: String,
+    table_name: String,
+    table_id: i64,
+    columns: Vec<ColumnDef>,
+    field_ids: Vec<i64>,
+}
+
+impl AlteredTable {
+    /// Gives `setup`, of a later stage of the table with `columns`, the field
+    /// ids the change gave the table's columns. A stage whose columns are not
+    /// the table's after the change is refused, and so is one of another table
+    /// of the same name.
+    fn take_columns(&self, setup: &mut WriteSetupResult, columns: &[ColumnDef]) -> Result<()> {
+        if setup.table_id != self.table_id {
+            return Err(crate::DuckLakeError::Conflict(format!(
+                "{}.{} is no longer the table {} whose columns this transaction changes",
+                self.schema_name, self.table_name, self.table_id
+            )));
+        }
+        if !same_columns(&self.columns, columns) {
+            return Err(crate::DuckLakeError::InvalidConfig(format!(
+                "{}.{} is staged with the columns it has after this transaction's column \
+                 changes, and this stage's columns are not those",
+                self.schema_name, self.table_name
+            )));
+        }
+        setup.column_ids = top_level_column_ids(&catalog_column_defs(columns)?, &self.field_ids)?;
+        setup.field_ids.clone_from(&self.field_ids);
+        Ok(())
+    }
+}
+
 /// High-level writer for DuckLake tables.
 #[derive(Debug, Clone)]
 pub struct DuckLakeTableWriter {
@@ -560,6 +597,9 @@ pub struct DuckLakeTableWriter {
     /// head its write begins at: changes committed since it conflict with
     /// the write as they do with official's insert.
     planned_base_snapshot: Option<i64>,
+    /// A table whose columns the transaction this writer stages for changes:
+    /// a stage of it takes the table's columns after the change.
+    altered: Option<Arc<AlteredTable>>,
     object_store: Arc<dyn ObjectStore>,
     /// The key path portion of the data_path (e.g., "/prefix/data/")
     base_key_path: String,
@@ -627,6 +667,7 @@ impl DuckLakeTableWriter {
         Ok(Self {
             metadata,
             planned_base_snapshot: None,
+            altered: None,
             object_store,
             base_key_path: key_path,
             compression: Compression::UNCOMPRESSED,
@@ -826,6 +867,12 @@ impl DuckLakeTableWriter {
         })?;
         if let Some(planned) = self.planned_base_snapshot {
             setup.base_snapshot_id = setup.base_snapshot_id.min(planned);
+        }
+        if let Some(altered) = &self.altered
+            && altered.schema_name == schema_name
+            && altered.table_name == table_name
+        {
+            altered.take_columns(&mut setup, columns)?;
         }
         Ok(setup)
     }
@@ -2391,6 +2438,7 @@ impl DuckLakeTableWriter {
                     dropped_files: Vec::new(),
                     inlined_flush: false,
                     tags: TableTags::default(),
+                    column_changes: None,
                 },
                 object_paths: Vec::new(),
                 files_written: 0,
@@ -2485,6 +2533,7 @@ impl DuckLakeTableWriter {
                 dropped_files: Vec::new(),
                 inlined_flush: false,
                 tags: TableTags::default(),
+                column_changes: None,
             },
             object_paths,
             files_written,
@@ -2788,7 +2837,7 @@ impl DuckLakeWriteTransaction<'_> {
         }
 
         let prepared = self
-            .writer
+            .writer_for(schema_name, table_name)
             .prepare_rows_inner(schema_name, table_name, arrow_schema, mode, batches, true)
             .await?;
         self.join_stage(prepared).await
@@ -2810,7 +2859,10 @@ impl DuckLakeWriteTransaction<'_> {
             return Ok(());
         }
 
-        let writer = self.writer.clone().with_options(options);
+        let writer = self
+            .writer_for(schema_name, table_name)
+            .into_owned()
+            .with_options(options);
         let prepared = writer
             .prepare_rows_inner(schema_name, table_name, arrow_schema, mode, batches, true)
             .await?;
@@ -2860,7 +2912,10 @@ impl DuckLakeWriteTransaction<'_> {
         options: &DuckLakeWriteOptions,
         snapshot_id_columns: &[&str],
     ) -> Result<PreparedTableWrite> {
-        let writer = self.writer.clone().with_options(options);
+        let writer = self
+            .writer_for(schema_name, table_name)
+            .into_owned()
+            .with_options(options);
         if !writer.should_inline(
             schema_name,
             table_name,
@@ -2970,7 +3025,7 @@ impl DuckLakeWriteTransaction<'_> {
         }
         let delete_paths = self.delete_paths(schema_name, table_name, positional_deletes)?;
         let prepared = self
-            .writer
+            .writer_for(schema_name, table_name)
             .prepare_rows_inner(schema_name, table_name, arrow_schema, mode, batches, true)
             .await;
         self.join_with_deletes(prepared, delete_paths, positional_deletes, inlined_deletes)
@@ -3042,16 +3097,12 @@ impl DuckLakeWriteTransaction<'_> {
         if positional_deletes.is_empty() && inlined_deletes.is_empty() {
             return Ok(());
         }
-        let validation_schema =
-            self.writer
-                .validation_schema(schema_name, table_name, arrow_schema)?;
+        let writer = self.writer_for(schema_name, table_name);
+        let validation_schema = writer.validation_schema(schema_name, table_name, arrow_schema)?;
         let columns = arrow_schema_to_column_defs(&validation_schema)?;
-        let setup = self.writer.begin_write_transaction(
-            schema_name,
-            table_name,
-            &columns,
-            WriteMode::Append,
-        )?;
+        let setup =
+            writer.begin_write_transaction(schema_name, table_name, &columns, WriteMode::Append)?;
+        drop(writer);
         let object_paths = self.delete_paths(schema_name, table_name, positional_deletes)?;
         let prepared = PreparedTableWrite {
             write: StagedTableWrite {
@@ -3072,6 +3123,7 @@ impl DuckLakeWriteTransaction<'_> {
                 dropped_files: Vec::new(),
                 inlined_flush: false,
                 tags: TableTags::default(),
+                column_changes: None,
             },
             object_paths,
             files_written: 0,
@@ -3135,6 +3187,163 @@ impl DuckLakeWriteTransaction<'_> {
         self.add_stage(prepared).map_err(|(error, _)| error)
     }
 
+    /// Stages changes to the columns of the live table
+    /// `schema_name.table_name`, read with the columns of `table_schema`, as
+    /// DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them.
+    /// Each of `added`, which must be nullable, takes a new column id, and files
+    /// written before read it as NULL. Each column named in `ended` gets an
+    /// `end_snapshot`; its values stay in the files written before until they
+    /// expire. Every other column keeps its id, so every file of the table
+    /// still resolves its columns.
+    ///
+    /// Returns the table's schema after the changes. The table's later stages
+    /// in this transaction, its rows and deletes, are staged with that schema
+    /// and take the ids of its columns from this stage. A table's column
+    /// changes are staged once, before any of its rows or deletes; a stage
+    /// that writes no rows ([`Self::stage_tags`], [`Self::stage_unchanged`])
+    /// may come before.
+    ///
+    /// The commit makes the changes in its snapshot, before the table's rows
+    /// and deletes, as one schema change of the table. It requires the
+    /// expected base snapshot
+    /// ([`TableWriteOptions::with_expected_base_snapshot_id`]), and is refused
+    /// as [`Conflict`](crate::DuckLakeError::Conflict) when the table's live
+    /// columns are not those of `table_schema` or the table moved since that
+    /// snapshot. Only the single-catalog PostgreSQL writer commits it; the
+    /// others refuse it as [`Unsupported`](crate::DuckLakeError::Unsupported).
+    pub fn stage_columns(
+        &mut self,
+        schema_name: &str,
+        table_name: &str,
+        table_schema: &Schema,
+        added: &[Field],
+        ended: &[&str],
+    ) -> Result<SchemaRef> {
+        let refuse = |why: String| {
+            Err(crate::DuckLakeError::InvalidConfig(format!(
+                "column changes of {schema_name}.{table_name}: {why}"
+            )))
+        };
+        if added.is_empty() && ended.is_empty() {
+            return refuse("no column is added or ended".to_string());
+        }
+        let mut ended_names = std::collections::HashSet::new();
+        for name in ended {
+            if !table_schema
+                .fields()
+                .iter()
+                .any(|field| field.name() == name)
+            {
+                return refuse(format!("the table has no column '{name}' to end"));
+            }
+            if !ended_names.insert(*name) {
+                return refuse(format!("column '{name}' is ended twice"));
+            }
+        }
+        let mut names = table_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().to_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        for field in added {
+            if !field.is_nullable() {
+                return refuse(format!(
+                    "an added column is nullable, and '{}' is not",
+                    field.name()
+                ));
+            }
+            if !names.insert(field.name().to_lowercase()) {
+                return refuse(format!(
+                    "column '{}' is named as a column the table has or had in this change",
+                    field.name()
+                ));
+            }
+        }
+        let fields = table_schema
+            .fields()
+            .iter()
+            .filter(|field| !ended_names.contains(field.name().as_str()))
+            .cloned()
+            .chain(added.iter().map(|field| Arc::new(field.clone())))
+            .collect::<Vec<_>>();
+        if fields.is_empty() {
+            return refuse("a table keeps at least one column".to_string());
+        }
+        let after = Arc::new(Schema::new_with_metadata(
+            fields,
+            table_schema.metadata().clone(),
+        ));
+        if self
+            .writer
+            .metadata
+            .get_table_column_nullability(schema_name, table_name)?
+            .is_none()
+        {
+            return Err(crate::DuckLakeError::TableNotFound(format!(
+                "{schema_name}.{table_name}"
+            )));
+        }
+        let validation_schema = self
+            .writer
+            .validation_schema(schema_name, table_name, &after)?;
+        let columns = arrow_schema_to_column_defs(&validation_schema)?;
+        let setup = self.writer.begin_write_transaction(
+            schema_name,
+            table_name,
+            &columns,
+            WriteMode::Append,
+        )?;
+        if self.writes.iter().any(|staged| {
+            (staged.write.table_id == setup.table_id
+                || (staged.write.schema_name == schema_name
+                    && staged.write.table_name == table_name))
+                && !staged.write.writes_no_rows()
+        }) {
+            return refuse(
+                "the table is staged already; its column changes are staged once, before its \
+                 rows and deletes"
+                    .to_string(),
+            );
+        }
+        let mut prepared = Self::no_rows_stage(schema_name, table_name, setup.table_id);
+        prepared.write.base_snapshot_id = setup.base_snapshot_id;
+        prepared.write.columns = columns;
+        prepared.write.column_ids = setup.field_ids;
+        prepared.write.column_changes = Some(ColumnChanges {
+            added: added.iter().map(|field| field.name().clone()).collect(),
+            ended: ended.iter().map(|name| (*name).to_string()).collect(),
+        });
+        self.add_stage(prepared).map_err(|(error, _)| error)?;
+        Ok(after)
+    }
+
+    /// The writer that stages the table `schema_name.table_name`: one that
+    /// gives it the columns a stage of this transaction changed them to, when
+    /// one did.
+    fn writer_for(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> std::borrow::Cow<'_, DuckLakeTableWriter> {
+        let altered = self.writes.iter().find(|staged| {
+            staged.write.column_changes.is_some()
+                && staged.write.schema_name == schema_name
+                && staged.write.table_name == table_name
+        });
+        let Some(staged) = altered else {
+            return std::borrow::Cow::Borrowed(self.writer);
+        };
+        let mut writer = self.writer.clone();
+        writer.altered = Some(Arc::new(AlteredTable {
+            schema_name: schema_name.to_string(),
+            table_name: table_name.to_string(),
+            table_id: staged.write.table_id,
+            columns: staged.write.columns.clone(),
+            field_ids: staged.write.column_ids.clone(),
+        }));
+        std::borrow::Cow::Owned(writer)
+    }
+
     /// A stage of the live table `table_id`, named `schema_name.table_name`,
     /// that writes no rows ([`StagedTableWrite::writes_no_rows`]) and holds no
     /// condition yet.
@@ -3160,6 +3369,7 @@ impl DuckLakeWriteTransaction<'_> {
                 dropped_files: Vec::new(),
                 inlined_flush: false,
                 tags: TableTags::default(),
+                column_changes: None,
             },
             object_paths: Vec::new(),
             files_written: 0,
@@ -3438,6 +3648,7 @@ impl DuckLakeWriteTransaction<'_> {
                 dropped_files,
                 inlined_flush: false,
                 tags: TableTags::default(),
+                column_changes: None,
             },
             object_paths,
             files_written,

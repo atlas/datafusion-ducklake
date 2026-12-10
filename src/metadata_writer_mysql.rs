@@ -6311,6 +6311,7 @@ mod tests {
             dropped_files: Vec::new(),
             inlined_flush: false,
             tags: crate::metadata_writer::TableTags::default(),
+            column_changes: None,
         };
         let committed = writer
             .commit_multi_table(

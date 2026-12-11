@@ -4121,7 +4121,15 @@ impl DuckLakeWriteTransaction<'_> {
         let delete_paths = self.delete_paths(schema_name, table_name, positional_deletes)?;
         let prepared = self
             .writer
-            .prepare_rows_inner(schema_name, table_name, arrow_schema, mode, batches, true, None)
+            .prepare_rows_inner(
+                schema_name,
+                table_name,
+                arrow_schema,
+                mode,
+                batches,
+                true,
+                None,
+            )
             .await;
         self.join_with_deletes(prepared, delete_paths, positional_deletes, inlined_deletes)
             .await

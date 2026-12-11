@@ -66,7 +66,12 @@ pub const MULTICATALOG_LAYOUT_VERSION_KEY: &str = "datafusion_ducklake_multicata
 /// release at version 3 ignores them, and the single-catalog PostgreSQL
 /// writer cleans up no files, so [`MIN_VERSION`] stays 3. The other
 /// single-catalog backends gain nothing at version 4.
-pub const LAYOUT_VERSION: u64 = 4;
+///
+/// Version 5 adds, on PostgreSQL, the `(table_id, begin_snapshot,
+/// end_snapshot)` indexes of `ducklake_column`, `ducklake_data_file` and
+/// `ducklake_delete_file` that a table's changes are read by. An index changes
+/// nothing an older release reads or writes, so [`MIN_VERSION`] stays 3.
+pub const LAYOUT_VERSION: u64 = 5;
 
 /// The multicatalog layout version this release writes. Version 2 adds the
 /// `(table_id, column_id)` file-statistics index (#403). Version 3 gives the

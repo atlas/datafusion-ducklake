@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the PostgreSQL provider.
 - `DuckLakeWriteTransaction` joins successive staging calls for one table into one stage, so a
   table's rows and deletes can be staged a chunk at a time and committed as one snapshot.
+- `MetadataProvider::list_table_changes` lists the snapshots that changed a table with their
+  commit metadata, in one query; single-catalog layout version 5 indexes the catalog rows it reads.
 
 ### Deprecated
 

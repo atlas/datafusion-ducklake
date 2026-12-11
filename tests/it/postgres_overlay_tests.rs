@@ -456,3 +456,39 @@ async fn migrating_a_lake_at_layout_version_3_adds_the_overlay_tables() {
     );
     lake.writer().await;
 }
+
+/// The indexes a table's changes are read by are part of the layout: a lake at
+/// layout version 4 gains them on migrate.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn migrating_a_lake_at_layout_version_4_adds_the_change_indexes() {
+    let lake = Lake::start().await;
+    let indexes = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes
+             WHERE schemaname = $1 AND indexname IN (
+                 'idx_ducklake_column_changes', 'idx_ducklake_data_file_changes',
+                 'idx_ducklake_delete_file_changes')",
+        )
+        .bind(LAKE)
+        .fetch_one(&lake.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(indexes().await, 3);
+    sqlx::raw_sql(
+        "DROP INDEX lake.idx_ducklake_column_changes, lake.idx_ducklake_data_file_changes,
+                    lake.idx_ducklake_delete_file_changes;
+         UPDATE lake.ducklake_metadata SET value = '4'
+         WHERE key = 'datafusion_ducklake_version' AND scope IS NULL",
+    )
+    .execute(&lake.pool)
+    .await
+    .unwrap();
+
+    PostgresSingleCatalogMetadataWriter::migrate_lake(&lake.lake_pool())
+        .await
+        .unwrap();
+
+    assert_eq!(indexes().await, 3);
+}

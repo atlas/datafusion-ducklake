@@ -304,6 +304,21 @@ const SQL_CREATE_TABLES: &[&str] = &[
     )"#,
 ];
 
+/// Indexes of the catalog tables that record many rows of one table, read by
+/// table: a table's changes (`MetadataProvider::list_table_changes`,
+/// `get_table_head`) are read from each, and without these every read scans the
+/// whole lake's files. Each holds both snapshots, so a read of a table's changes
+/// needs no row of the table itself. `ducklake_table` is read by its key. Part
+/// of the layout from layout version 5, created after the tables they index.
+const SQL_CREATE_TABLE_CHANGE_INDEXES: [&str; 3] = [
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_column_changes
+        ON ducklake_column (table_id, begin_snapshot, end_snapshot)",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_changes
+        ON ducklake_data_file (table_id, begin_snapshot, end_snapshot)",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_changes
+        ON ducklake_delete_file (table_id, begin_snapshot, end_snapshot)",
+];
+
 /// The catalog tables official DuckDB inserts into by position, with their
 /// columns, keys and order as official has them. Schema and table ids default
 /// from an identity sequence, which a release before 0.10 takes them from,
@@ -1253,6 +1268,7 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
                 .await?;
         }
     }
+    create_missing(&mut tx, &SQL_CREATE_TABLE_CHANGE_INDEXES).await?;
     // A catalog created elsewhere may have `changes_made` NOT NULL, but the
     // row is seeded NULL and filled in at commit.
     let changes_not_null: bool = sqlx::query_scalar(
@@ -1419,10 +1435,14 @@ async fn relation_exists(conn: &mut sqlx::PgConnection, name: &str) -> Result<bo
 /// invalid index, which an interrupted `CREATE INDEX CONCURRENTLY` leaves, is
 /// dropped and built again.
 async fn create_missing_tables(conn: &mut sqlx::PgConnection) -> Result<()> {
-    for ddl in SQL_CREATE_TABLES
-        .iter()
-        .chain(&crate::overlay_postgres::SQL_CREATE_OVERLAY_TABLES)
-    {
+    create_missing(conn, SQL_CREATE_TABLES).await?;
+    create_missing(conn, &crate::overlay_postgres::SQL_CREATE_OVERLAY_TABLES).await
+}
+
+/// Run each of `ddls`, a `CREATE ... IF NOT EXISTS` statement, whose relation
+/// is missing, and again for an index a failed build left invalid.
+async fn create_missing(conn: &mut sqlx::PgConnection, ddls: &[&'static str]) -> Result<()> {
+    for ddl in ddls {
         let name = created_name(ddl);
         let invalid: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_index

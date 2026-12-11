@@ -370,9 +370,9 @@ projection occurs in DataFusion. Index declarations remain optional.
 | `CREATE TABLE [IF NOT EXISTS] … AS SELECT` via `execute_ducklake_sql` — rows and table metadata in one snapshot, nullable columns as in DuckDB, an empty result publishes no data file; SQLite, DuckDB, MySQL, and single-catalog PostgreSQL                                                                                     | ✅        |
 | `DROP TABLE` (via `MetadataWriter`)                                                                                                                                                                                                                                                                                              | ✅        |
 | Row-level deletes (Merge-On-Read delete files, read)                                                                                                                                                                                                                                                                             | ✅        |
-| SQL `DELETE FROM t [WHERE ...]` (positional deletes, inlined deletions of Parquet rows under the scoped `data_inlining_row_limit`, and inlined-row deletes, mixed in one snapshot; metadata-only truncate; SQLite, DuckDB, MySQL, multi-catalog PostgreSQL)                                                                      | ✅        |
-| SQL `UPDATE t SET c = e [, ...] [WHERE p]` (Parquet and inlined rows; new versions keep their row ids, inlined under the scoped `data_inlining_row_limit`; one snapshot; SQLite, DuckDB, MySQL, multi-catalog PostgreSQL)                                                                                                        | ✅        |
-| SQL `MERGE INTO t USING s ON c` (`MATCHED`, `NOT MATCHED`, and `NOT MATCHED BY SOURCE` clauses; one `UPDATE` or `DELETE`, any `INSERT` and `DO NOTHING`; Parquet, inlined, and partitioned targets; one snapshot; SQLite, DuckDB, MySQL, multi-catalog PostgreSQL)                                                               | ✅        |
+| SQL `DELETE FROM t [WHERE ...]` (positional deletes, inlined deletions of Parquet rows under the scoped `data_inlining_row_limit`, and inlined-row deletes, mixed in one snapshot; metadata-only truncate; SQLite, DuckDB, MySQL, PostgreSQL)                                                                                    | ✅        |
+| SQL `UPDATE t SET c = e [, ...] [WHERE p]` (Parquet and inlined rows; new versions keep their row ids, inlined under the scoped `data_inlining_row_limit`; one snapshot; SQLite, DuckDB, MySQL, PostgreSQL)                                                                                                                      | ✅        |
+| SQL `MERGE INTO t USING s ON c` (`MATCHED`, `NOT MATCHED`, and `NOT MATCHED BY SOURCE` clauses; one `UPDATE` or `DELETE`, any `INSERT` and `DO NOTHING`; Parquet, inlined, and partitioned targets; one snapshot; SQLite, DuckDB, MySQL, PostgreSQL)                                                                             | ✅        |
 | Snapshot-based consistency (bound at catalog creation)                                                                                                                                                                                                                                                                           | ✅        |
 | Filter pushdown to Parquet (row-group / page pruning)                                                                                                                                                                                                                                                                            | ✅        |
 | Filter pushdown into the catalog file listing — per-column statistics narrow the metadata query, so planning a selective scan or keyed mutation does not list every live file                                                                                                                                                    | ✅        |
@@ -575,8 +575,7 @@ settings, including `execution.time_zone`, are not inherited.
   `INSERT` sorts. Parquet files draw their row IDs before inlined rows. On an
   unsorted table inserted rows keep source order; official writes them in its
   join's output order, so their row IDs can differ.
-- **Backends**: SQLite, DuckDB, MySQL, and multi‑catalog PostgreSQL. The
-  single‑catalog PostgreSQL writer runs a `MERGE` that only inserts.
+- **Backends**: SQLite, DuckDB, MySQL, and both PostgreSQL writers.
 
 ---
 
@@ -825,8 +824,7 @@ checked in that order, before any check of the files the statement touches, so a
 commit of a `DELETE` or `UPDATE` checks them, whether staged or through
 `MetadataWriter::commit_deletes`, `commit_positional_deletes`,
 `commit_inlined_deletes`, `commit_truncate` or the `register_data_file*_with_deletes`
-commits; a refused commit removes the files it wrote. Such a conflict is not retried. The single-catalog PostgreSQL
-writer supports neither statement.
+commits; a refused commit removes the files it wrote. Such a conflict is not retried.
 
 Deletions are compared per data file, as official DuckLake compares them
 (`CheckFileConflicts`). A `DELETE` or `UPDATE` conflicts when another transaction,
@@ -1098,7 +1096,7 @@ These APIs let a caller change and read rows without knowing whether they are in
 catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
 
 - **Keyed mutations** (`DuckLakeTable::keyed_mutation(keys)`, on SQLite, DuckDB, MySQL and
-  multi-catalog PostgreSQL): `delete_by_keys` deletes the rows whose key equals a staged row's
+  both PostgreSQL writers): `delete_by_keys` deletes the rows whose key equals a staged row's
   (`DELETE ... WHERE (k) IN (SELECT k FROM staged)`), `update_by_keys` gives each matched row its
   staged row's values, matched to the table's columns by name, and keeps its `rowid` (`MERGE ...
   WHEN MATCHED THEN UPDATE SET *`; of staged rows sharing a key, the last one's values win, as a
@@ -1205,8 +1203,7 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   `data_inlining_row_limit` and none deleted inlined, is ended whole), and rows live then but
   not now are inserted again with their row ids, inlined within that limit, else in Parquet
   files embedding them, in the table's partition layout. It runs on SQLite, DuckDB, MySQL and
-  multi-catalog PostgreSQL; single-catalog PostgreSQL refuses it (`Unsupported`), as it refuses
-  `UPDATE` and `DELETE`. It is refused when the snapshot is not before the table's
+  both PostgreSQL writers. It is refused when the snapshot is not before the table's
   (`InvalidConfig`), the table did not exist then (`InvalidConfig`), the snapshot has expired
   (`InvalidSnapshot`), or its partition spec changed since (`Unsupported`). Columns added since
   and columns widened since (an integer to a wider one of the same signedness, `FLOAT` to

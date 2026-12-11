@@ -132,7 +132,7 @@ pub(crate) async fn execute_merge(
     if clauses.mutates() && !writer.supports_inlined_row_mutations() {
         return Err(DataFusionError::NotImplemented(
             "MERGE INTO with an UPDATE or DELETE action needs a writer that stages row \
-             mutations (SQLite, DuckDB, MySQL or multi-catalog PostgreSQL)"
+             mutations (SQLite, DuckDB, MySQL or PostgreSQL)"
                 .to_string(),
         ));
     }

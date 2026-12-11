@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Geometry columns as DuckDB's DuckLake stores them: a `geoarrow.wkb` field is written as a
   `geometry` column in a Parquet `GEOMETRY` column with its box and shapes in `extra_stats`, and a
   `geometry` column reads back as `geoarrow.wkb`.
+- The single-catalog PostgreSQL writer commits SQL `DELETE`, `UPDATE` and `MERGE`, keyed mutations
+  and the unstaged delete commits (`commit_deletes`, `register_data_files_with_deletes`).
 
 ### Deprecated
 

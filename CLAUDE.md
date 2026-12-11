@@ -261,8 +261,7 @@ runtime.register_object_store(&Url::parse("s3://ducklake-data/")?, s3);
 - Non-empty `CREATE TABLE AS SELECT` through `SessionContext::sql` is rejected before publishing
   metadata; run it through `execute_ducklake_sql`.
 - Writes, including SQL `UPDATE` and `DELETE`, are supported on SQLite, DuckDB, MySQL and
-  PostgreSQL; the single-catalog PostgreSQL writer supports neither `UPDATE` nor `DELETE`
-  (see `COMPATIBILITY.md`)
+  PostgreSQL (see `COMPATIBILITY.md`)
 - No SQL `AS OF` syntax; use `DuckLakeCatalog::with_snapshot`,
   `DuckLakeCatalog::with_snapshot_at`, or `ducklake_table_at` for snapshot selection
 - Nested types (lists, structs, maps) are not pruned by statistics (see `COMPATIBILITY.md`)

@@ -6,8 +6,10 @@
 //! `ducklake_catalog*` map tables) and is not part of the DuckLake spec.
 //!
 //! Modelled on [`crate::metadata_writer_mysql::MySqlMetadataWriter`]: same
-//! single-catalog structure and supported surface, SQL mapped to Postgres. Deletes,
-//! upserts, compaction and type promotion inherit their erroring trait defaults, and
+//! single-catalog structure and supported surface, SQL mapped to Postgres. `DELETE`
+//! and `UPDATE` commit their row mutations through `commit_multi_table`, or
+//! through `commit_deletes` when they only write delete files. Truncate,
+//! compaction and type promotion inherit their erroring trait defaults, and
 //! [`MetadataWriter::catalog_id`] inherits `None` so paths stay unscoped. Sync trait
 //! methods bridge async sqlx via `crate::metadata_provider::block_on`, so a
 //! multi-threaded Tokio runtime is required.
@@ -28,12 +30,13 @@ use crate::error::{TypeChangeOperation, TypeChangeWriteMode};
 use crate::metadata_pool_postgres::LakePool;
 use crate::metadata_provider::{TagObjectType, TagTarget};
 use crate::metadata_writer::{
-    ColumnDef, CommitIds, ConflictScope, DataFileInfo, ExistingCatalogColumn, MetadataWriter,
-    MultiTableCommit, ReservedTables, SnapshotCommitMetadata, StagedTableData, StagedTableWrite,
-    StoredTablePaths, WriteMode, WriteSetupResult, assign_column_ids, catalog_column_defs,
-    catalog_column_type_equal, catalog_column_type_requires_migration, catalog_columns_differ,
-    quote_snapshot_name, quote_snapshot_table, snapshot_has_change, staged_table_write_changes,
-    table_write_changes, tag_change, top_level_column_ids, validate_name,
+    ColumnDef, CommitIds, ConflictScope, DataFileInfo, DeleteFileEntry, ExistingCatalogColumn,
+    InlinedRowRef, MetadataWriter, MultiTableCommit, ReservedTables, SnapshotCommitMetadata,
+    StagedTableData, StagedTableWrite, StoredTablePaths, WriteMode, WriteSetupResult,
+    assign_column_ids, catalog_column_defs, catalog_column_type_equal,
+    catalog_column_type_requires_migration, catalog_columns_differ, quote_snapshot_name,
+    quote_snapshot_table, snapshot_has_change, staged_table_write_changes, table_write_changes,
+    tag_change, top_level_column_ids, validate_name,
 };
 use crate::metadata_writer::{
     InlinedFlushTable, LEGACY_CATALOG_ID_COUNTERS, ReservedTableId, inlined_flush_changes,
@@ -1841,6 +1844,7 @@ async fn record_snapshot_changes(
 /// Record the change summary for a data-write commit: whether this snapshot also
 /// created the schema/table or altered it, plus the insert/delete shape from
 /// [`table_write_changes`]. Mirrors the MySQL and SQLite writers.
+#[allow(clippy::too_many_arguments)]
 async fn record_table_write_changes(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     snapshot_id: i64,
@@ -1848,6 +1852,7 @@ async fn record_table_write_changes(
     schema_name: &str,
     table_name: &str,
     mode: WriteMode,
+    has_deletes: bool,
     commit_metadata: &SnapshotCommitMetadata,
 ) -> Result<()> {
     let replaced_existing_data: bool = sqlx::query_scalar(
@@ -1861,7 +1866,8 @@ async fn record_table_write_changes(
     .fetch_one(&mut **tx)
     .await?;
 
-    let write_changes = table_write_changes(table_id, mode, false, (replaced_existing_data, false));
+    let write_changes =
+        table_write_changes(table_id, mode, has_deletes, (replaced_existing_data, false));
     record_table_changes(
         tx,
         snapshot_id,
@@ -2616,6 +2622,136 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         self.data_inlining_row_limit
     }
 
+    fn commit_positional_deletes(
+        &self,
+        table_id: i64,
+        schema_name: &str,
+        table_name: &str,
+        base_snapshot: i64,
+        deletes: &[DeleteFileEntry],
+    ) -> Result<CommitIds> {
+        self.commit_deletes(
+            table_id,
+            schema_name,
+            table_name,
+            base_snapshot,
+            deletes,
+            &[],
+        )
+    }
+
+    fn commit_inlined_deletes(
+        &self,
+        table_id: i64,
+        schema_name: &str,
+        table_name: &str,
+        base_snapshot: i64,
+        rows: &[InlinedRowRef],
+    ) -> Result<CommitIds> {
+        self.commit_deletes(table_id, schema_name, table_name, base_snapshot, &[], rows)
+    }
+
+    /// A `DELETE ... WHERE` that writes no rows: one snapshot that supersedes
+    /// the delete file of each data file in `positional` and ends each inlined
+    /// row in `inlined`, after the conflict checks of a staged delete.
+    fn commit_deletes(
+        &self,
+        table_id: i64,
+        _schema_name: &str,
+        _table_name: &str,
+        base_snapshot: i64,
+        positional: &[DeleteFileEntry],
+        inlined: &[InlinedRowRef],
+    ) -> Result<CommitIds> {
+        if positional.is_empty() && inlined.is_empty() {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "commit_deletes requires at least one delete".to_string(),
+            ));
+        }
+        crate::metadata_writer::validate_delete_entries(WriteMode::Append, positional)?;
+        if inlined
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != inlined.len()
+        {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "commit_deletes contains duplicate inlined rows".to_string(),
+            ));
+        }
+        self.block_on(async {
+            let mut tx = self.pool.begin().await?;
+            // Taking the snapshot id serializes this commit with the lake's
+            // others, so the checks below see every commit before it.
+            let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
+            let ours = crate::metadata_writer::TableChanges {
+                deleted_from: !positional.is_empty(),
+                deleted_inlined: !inlined.is_empty(),
+                ..crate::metadata_writer::TableChanges::default()
+            };
+            crate::metadata_writer_postgres::check_table_conflicts(
+                &mut tx,
+                table_id,
+                base_snapshot,
+                ours,
+                &crate::metadata_writer::FileChanges::of_delete_entries(positional),
+            )
+            .await?;
+            apply_positional_deletes_at_snapshot(
+                &mut tx,
+                table_id,
+                snapshot_id,
+                base_snapshot,
+                positional,
+            )
+            .await?;
+            apply_inlined_deletes_at_snapshot(
+                &mut tx,
+                table_id,
+                snapshot_id,
+                base_snapshot,
+                inlined,
+            )
+            .await?;
+            record_snapshot_changes(
+                &mut tx,
+                snapshot_id,
+                &crate::metadata_writer::table_storage_changes(
+                    table_id,
+                    None,
+                    ours.deleted_from,
+                    ours.deleted_inlined,
+                ),
+                &SnapshotCommitMetadata::default(),
+            )
+            .await?;
+            let schema_id: i64 =
+                sqlx::query_scalar("SELECT schema_id FROM ducklake_table WHERE table_id = $1")
+                    .bind(table_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            self.commit_networked(tx).await?;
+            Ok(CommitIds {
+                snapshot_id,
+                schema_id,
+                table_id,
+            })
+        })
+    }
+
+    /// `commit_multi_table` commits the row mutations an `UPDATE` stages with
+    /// its new rows, in one snapshot.
+    fn supports_update(&self) -> bool {
+        true
+    }
+
+    /// `commit_multi_table` commits the row mutations `UPDATE` and `DELETE`
+    /// stage: files dropped whole, inlined deletions and inlined rows that
+    /// keep their row ids, as official does.
+    fn supports_inlined_row_mutations(&self) -> bool {
+        true
+    }
+
     fn reserved_inlining_column(&self, columns: &[String]) -> Result<Option<String>> {
         let system = self.block_on(
             crate::metadata_provider_postgres::catalog_inlined_system_columns(&self.pool),
@@ -3006,7 +3142,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         table_id: i64,
         schema_name: &str,
         table_name: &str,
-        _snapshot_id: i64,
+        snapshot_id: i64,
         file: &DataFileInfo,
         mode: WriteMode,
         base_snapshot: i64,
@@ -3015,126 +3151,82 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         commit_metadata: &SnapshotCommitMetadata,
         expected_base_snapshot_id: Option<i64>,
     ) -> Result<CommitIds> {
-        self.block_on(async {
-            // Single atomic commit: insert the snapshot row + create schema/table if
-            // absent + finalize the column generation + retire the prior generation
-            // (Replace), then register this file and advance the monotonic
-            // row-lineage counter — all in one transaction, so the head only ever
-            // resolves to fully-populated data.
-            let mut tx = self.pool.begin().await?;
+        self.register_data_files_with_deletes_and_commit_metadata(
+            table_id,
+            schema_name,
+            table_name,
+            snapshot_id,
+            std::slice::from_ref(file),
+            &[],
+            mode,
+            base_snapshot,
+            columns,
+            column_ids,
+            commit_metadata,
+            expected_base_snapshot_id,
+        )
+    }
 
-            let ids = finalize_snapshot(
-                &mut tx,
-                schema_name,
-                table_name,
-                table_id,
-                columns,
-                column_ids,
-                mode,
-                base_snapshot,
-                self.reserved_tables.take(table_id),
-            )
-            .await?;
-            let (snapshot_id, table_id) = (ids.snapshot_id, ids.table_id);
+    #[allow(clippy::too_many_arguments)]
+    fn register_data_file_with_deletes(
+        &self,
+        table_id: i64,
+        schema_name: &str,
+        table_name: &str,
+        snapshot_id: i64,
+        file: &DataFileInfo,
+        deletes: &[DeleteFileEntry],
+        mode: WriteMode,
+        base_snapshot: i64,
+        columns: &[ColumnDef],
+        column_ids: &[i64],
+    ) -> Result<CommitIds> {
+        self.register_data_files_with_deletes_and_commit_metadata(
+            table_id,
+            schema_name,
+            table_name,
+            snapshot_id,
+            std::slice::from_ref(file),
+            deletes,
+            mode,
+            base_snapshot,
+            columns,
+            column_ids,
+            &SnapshotCommitMetadata::default(),
+            None,
+        )
+    }
 
-            // Caller-supplied precondition: the table's data-file generation must
-            // not have moved past the snapshot the input was read at. Replace is
-            // already fenced against `base_snapshot` inside finalize_snapshot.
-            if mode != WriteMode::Replace
-                && let Some(expected_base_snapshot_id) = expected_base_snapshot_id
-            {
-                detect_replace_conflict(
-                    &mut tx,
-                    table_id,
-                    expected_base_snapshot_id,
-                    ConflictScope::Table,
-                )
-                .await?;
-            }
-
-            // Partition-spec fence: this file must be consistent with the table's live
-            // partition generation at commit time (both directions — see
-            // enforce_partition_fence). The tx rolls back on a Conflict.
-            let partition_generation = live_partition_id(&mut tx, table_id).await?;
-            crate::metadata_writer::enforce_partition_fence(table_id, partition_generation, file)?;
-
-            // Seed the stats row for the Append path (Replace already seeded it in
-            // finalize_snapshot); ON CONFLICT DO NOTHING is a no-op if it exists.
-            seed_table_stats(&mut tx, table_id).await?;
-
-            let next_row_id: i64 =
-                sqlx::query("SELECT next_row_id FROM ducklake_table_stats WHERE table_id = $1")
-                    .bind(table_id)
-                    .fetch_one(&mut *tx)
-                    .await?
-                    .try_get(0)?;
-            let row_ids = crate::metadata_writer::allocate_row_id_start(next_row_id, file);
-
-            let data_file_id: i64 = sqlx::query(
-                "INSERT INTO ducklake_data_file
-                     (table_id, path, path_is_relative, file_size_bytes,
-                      footer_size, record_count, row_id_start, begin_snapshot)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING data_file_id",
-            )
-            .bind(table_id)
-            .bind(&file.path)
-            .bind(file.path_is_relative)
-            .bind(file.file_size_bytes)
-            .bind(file.footer_size)
-            .bind(file.record_count)
-            .bind(row_ids.stored)
-            .bind(snapshot_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
-
-            // Persist the file's zone maps + refresh the roll-up.
-            crate::metadata_writer_postgres::insert_file_column_stats(
-                &mut tx,
-                table_id,
-                data_file_id,
-                &file.column_stats,
-            )
-            .await?;
-            insert_partition_metadata(&mut tx, table_id, data_file_id, file).await?;
-            crate::metadata_writer_postgres::merge_file_table_column_stats(
-                &mut tx,
-                table_id,
-                &crate::metadata_writer::catalog_fields(columns, column_ids)?,
-                &crate::metadata_writer::file_column_stats([file]),
-            )
-            .await?;
-
-            // Advance the counter and accumulate stats. `next_row_id`
-            // monotonically increases over the table's lifetime.
-            sqlx::query(
-                "UPDATE ducklake_table_stats
-                 SET next_row_id     = next_row_id + $1,
-                     record_count    = record_count + $2,
-                     file_size_bytes = file_size_bytes + $3
-                 WHERE table_id = $4",
-            )
-            .bind(row_ids.advance)
-            .bind(file.record_count)
-            .bind(file.file_size_bytes)
-            .bind(table_id)
-            .execute(&mut *tx)
-            .await?;
-
-            record_table_write_changes(
-                &mut tx,
-                snapshot_id,
-                table_id,
-                schema_name,
-                table_name,
-                mode,
-                commit_metadata,
-            )
-            .await?;
-
-            self.commit_networked(tx).await?;
-            Ok(ids)
-        })
+    #[allow(clippy::too_many_arguments)]
+    fn register_data_file_with_deletes_and_commit_metadata(
+        &self,
+        table_id: i64,
+        schema_name: &str,
+        table_name: &str,
+        snapshot_id: i64,
+        file: &DataFileInfo,
+        deletes: &[DeleteFileEntry],
+        mode: WriteMode,
+        base_snapshot: i64,
+        columns: &[ColumnDef],
+        column_ids: &[i64],
+        commit_metadata: &SnapshotCommitMetadata,
+        expected_base_snapshot_id: Option<i64>,
+    ) -> Result<CommitIds> {
+        self.register_data_files_with_deletes_and_commit_metadata(
+            table_id,
+            schema_name,
+            table_name,
+            snapshot_id,
+            std::slice::from_ref(file),
+            deletes,
+            mode,
+            base_snapshot,
+            columns,
+            column_ids,
+            commit_metadata,
+            expected_base_snapshot_id,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3171,8 +3263,75 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         table_id: i64,
         schema_name: &str,
         table_name: &str,
+        snapshot_id: i64,
+        files: &[DataFileInfo],
+        mode: WriteMode,
+        base_snapshot: i64,
+        columns: &[ColumnDef],
+        column_ids: &[i64],
+        commit_metadata: &SnapshotCommitMetadata,
+        expected_base_snapshot_id: Option<i64>,
+    ) -> Result<CommitIds> {
+        self.register_data_files_with_deletes_and_commit_metadata(
+            table_id,
+            schema_name,
+            table_name,
+            snapshot_id,
+            files,
+            &[],
+            mode,
+            base_snapshot,
+            columns,
+            column_ids,
+            commit_metadata,
+            expected_base_snapshot_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_data_files_with_deletes(
+        &self,
+        table_id: i64,
+        schema_name: &str,
+        table_name: &str,
+        snapshot_id: i64,
+        files: &[DataFileInfo],
+        deletes: &[DeleteFileEntry],
+        mode: WriteMode,
+        base_snapshot: i64,
+        columns: &[ColumnDef],
+        column_ids: &[i64],
+    ) -> Result<CommitIds> {
+        self.register_data_files_with_deletes_and_commit_metadata(
+            table_id,
+            schema_name,
+            table_name,
+            snapshot_id,
+            files,
+            deletes,
+            mode,
+            base_snapshot,
+            columns,
+            column_ids,
+            &SnapshotCommitMetadata::default(),
+            None,
+        )
+    }
+
+    /// Every file registration lands here: one snapshot that creates the
+    /// schema and table if absent, finalizes the column generation, retires
+    /// the prior generation (Replace), registers `files`, and supersedes the
+    /// delete file of each data file in `deletes`, as an `UPDATE` commits its
+    /// new row versions with its deletions.
+    #[allow(clippy::too_many_arguments)]
+    fn register_data_files_with_deletes_and_commit_metadata(
+        &self,
+        table_id: i64,
+        schema_name: &str,
+        table_name: &str,
         _snapshot_id: i64,
         files: &[DataFileInfo],
+        deletes: &[DeleteFileEntry],
         mode: WriteMode,
         base_snapshot: i64,
         columns: &[ColumnDef],
@@ -3185,6 +3344,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 "register_data_files: files must be non-empty".to_string(),
             ));
         }
+        crate::metadata_writer::validate_delete_entries(mode, deletes)?;
         self.block_on(async {
             let mut tx = self.pool.begin().await?;
             let ids = finalize_snapshot(
@@ -3208,6 +3368,21 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     table_id,
                     expected_base_snapshot_id,
                     ConflictScope::Table,
+                )
+                .await?;
+            }
+            if !deletes.is_empty() {
+                let ours = crate::metadata_writer::TableChanges {
+                    inserted_into: true,
+                    deleted_from: true,
+                    ..crate::metadata_writer::TableChanges::default()
+                };
+                crate::metadata_writer_postgres::check_table_conflicts(
+                    &mut tx,
+                    table_id,
+                    base_snapshot,
+                    ours,
+                    &crate::metadata_writer::FileChanges::of_delete_entries(deletes),
                 )
                 .await?;
             }
@@ -3284,6 +3459,14 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             .bind(table_id)
             .execute(&mut *tx)
             .await?;
+            apply_positional_deletes_at_snapshot(
+                &mut tx,
+                table_id,
+                snapshot_id,
+                base_snapshot,
+                deletes,
+            )
+            .await?;
             record_table_write_changes(
                 &mut tx,
                 snapshot_id,
@@ -3291,6 +3474,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 schema_name,
                 table_name,
                 mode,
+                !deletes.is_empty(),
                 commit_metadata,
             )
             .await?;
@@ -3742,6 +3926,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 schema_name,
                 table_name,
                 mode,
+                false,
                 &SnapshotCommitMetadata::default(),
             )
             .await?;

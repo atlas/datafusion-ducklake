@@ -411,11 +411,11 @@ async fn sql_create_then_insert_then_select() {
     assert_eq!(n, 2);
 }
 
-/// A MERGE that only inserts is a plain append, which this writer commits;
-/// one with an UPDATE or DELETE action is refused before anything is written.
+/// A MERGE that only inserts is a plain append; one with an UPDATE or DELETE
+/// action commits its row mutations in one snapshot of its own.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
-async fn merge_inserts_and_refuses_row_mutations() {
+async fn merge_inserts_and_mutates_rows() {
     let (writer, pool, conn_str, _tmp, _container) = setup().await.unwrap();
     let snapshot = writer.create_snapshot().unwrap();
     writer.get_or_create_schema("main", None, snapshot).unwrap();
@@ -459,10 +459,19 @@ async fn merge_inserts_and_refuses_row_mutations() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    let refused = execute_ducklake_sql(&ctx, &catalog, &merge("WHEN MATCHED THEN DELETE"))
-        .await
-        .unwrap_err();
-    let snapshots_after_refusal: i64 =
+    let updated = execute_ducklake_sql(
+        &ctx,
+        &catalog,
+        "MERGE INTO lake.main.nums AS t
+         USING (VALUES (1, 'uno')) AS s(id, name)
+         ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = s.name",
+    )
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
+    let snapshots_after_update: i64 =
         sqlx::query_scalar("SELECT max(snapshot_id) FROM ducklake_snapshot")
             .fetch_one(&pool)
             .await
@@ -486,11 +495,15 @@ async fn merge_inserts_and_refuses_row_mutations() {
         2
     );
     assert_eq!(
-        refused.to_string(),
-        "This feature is not implemented: MERGE INTO with an UPDATE or DELETE action needs a \
-         writer that stages row mutations (SQLite, DuckDB, MySQL or multi-catalog PostgreSQL)"
+        updated[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::UInt64Array>()
+            .unwrap()
+            .value(0),
+        1
     );
-    assert_eq!(snapshots_after_refusal, snapshots_after_insert);
+    assert_eq!(snapshots_after_update, snapshots_after_insert + 1);
     let ids = rows[0]
         .column(0)
         .as_any()
@@ -500,7 +513,7 @@ async fn merge_inserts_and_refuses_row_mutations() {
         .map(|row| arrow::util::display::array_value_to_string(rows[0].column(1), row).unwrap())
         .collect();
     assert_eq!(ids.values().to_vec(), vec![1, 2]);
-    assert_eq!(names, vec!["one", "two"]);
+    assert_eq!(names, vec!["uno", "two"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1183,7 +1196,7 @@ async fn unsupported_operations_error() {
             .is_err(),
         "type promotion must be rejected"
     );
-    assert!(!writer.supports_update(), "UPDATE is not supported");
+    assert!(writer.supports_update(), "UPDATE is supported");
 }
 
 // ---------------------------------------------------------------------------

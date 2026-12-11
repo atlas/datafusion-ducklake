@@ -406,7 +406,7 @@ impl<'a> RestoreContext<'a> {
         if !writer.supports_inlined_row_mutations() {
             return Err(DuckLakeError::Unsupported(
                 "restoring rows needs a writer that stages row mutations (SQLite, DuckDB, \
-                 MySQL or multi-catalog PostgreSQL)"
+                 MySQL or PostgreSQL)"
                     .to_string(),
             ));
         }

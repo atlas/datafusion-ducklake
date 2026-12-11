@@ -49,6 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Overlays on single-catalog PostgreSQL: `OverlayBaseProvider` and `DuckLakeOverlayTable` read a
   table layered over another at a pinned base snapshot, less the rows it hides. Single-catalog
   layout version 4 adds the overlay tables; `migrate` creates them.
+- `LakePool` shares one PostgreSQL pool between lakes kept in schemas of their own:
+  `PostgresMetadataProvider::from_lake`, `PostgresSingleCatalogMetadataWriter::from_lake` and
+  `migrate_lake` reach the lake in the pool's schema, and `initialize_schema` creates the schema.
+- `PostgresSingleCatalogMetadataWriter::drop_table` ends a table's live catalog rows at a new
+  snapshot, as DuckLake's `DROP TABLE` does.
+- `MetadataProvider::get_table_head` (the latest snapshot that changed a table) and
+  `find_snapshot_committed_with` (a snapshot by its exact commit metadata, after a snapshot), on
+  the PostgreSQL provider.
 
 ### Deprecated
 

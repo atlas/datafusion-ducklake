@@ -587,3 +587,59 @@ fn parquet_files(dir: &std::path::Path) -> usize {
         })
         .sum()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_drop_holds_the_tags_it_expects_in_its_transaction() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data).await;
+    let table = seed(&writer, &pool, "t").await;
+    let mut transaction = writer.transaction();
+    transaction
+        .stage_tags("main", "t", table, writes(value("a")))
+        .unwrap();
+    transaction.commit().await.unwrap();
+    let before = head(&pool).await;
+    let catalog = catalog_writer(&pool);
+
+    let unfenced = TableTags::default().expect(KEY, TagValue::Absent).unwrap();
+    let refused = catalog
+        .drop_table_expecting("main", "t", unfenced)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, DuckLakeError::Conflict(_)), "{refused}");
+    assert_eq!(head(&pool).await, before, "no snapshot");
+    assert!(
+        provider(&pool)
+            .get_table_by_name(
+                provider(&pool)
+                    .get_schema_by_name("main", before)
+                    .unwrap()
+                    .unwrap()
+                    .schema_id,
+                "t",
+                before
+            )
+            .unwrap()
+            .is_some(),
+        "the table is live"
+    );
+
+    let writing = catalog
+        .drop_table_expecting("main", "t", writes(value("b")))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(writing, DuckLakeError::InvalidConfig(_)),
+        "{writing}"
+    );
+
+    let fenced = TableTags::default().expect(KEY, value("a")).unwrap();
+    assert!(
+        catalog
+            .drop_table_expecting("main", "t", fenced)
+            .await
+            .unwrap()
+    );
+}

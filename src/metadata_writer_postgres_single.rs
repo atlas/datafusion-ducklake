@@ -489,13 +489,15 @@ impl PostgresSingleCatalogMetadataWriter {
         })
     }
 
-    /// Where the lake keeps its data, or `None` when its catalog does not exist yet or
-    /// records no data path. Any other failure to read it is an error, never `None`, so
-    /// a caller may treat `None` as "a lake to create" without moving one that exists.
+    /// Where the lake in `lake`'s schema keeps its data, or `None` when its catalog does
+    /// not exist yet or records no data path. Any other failure to read it is an error,
+    /// never `None`, so a caller may treat `None` as "a lake to create" without moving one
+    /// that exists. It reads a catalog at any layout version, so a caller may find a lake
+    /// [`Self::migrate_lake`] has yet to bring up to date, and needs only to read it.
     ///
     /// Read on the catalog runtime, like every other use of the pool.
-    pub async fn data_path(&self) -> Result<Option<String>> {
-        let pool = self.pool.clone();
+    pub async fn lake_data_path(lake: &LakePool) -> Result<Option<String>> {
+        let pool = lake.clone();
         crate::metadata_provider::connect_on_catalog_runtime(async move {
             let catalog: Option<String> =
                 sqlx::query_scalar("SELECT to_regclass('ducklake_metadata')::text")

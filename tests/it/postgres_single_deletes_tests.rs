@@ -634,34 +634,48 @@ async fn a_login_that_may_only_change_rows_commits_to_a_lake() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
-async fn a_lakes_data_path_is_none_until_it_is_created() {
+async fn a_lakes_data_path_is_none_until_it_is_set_at_any_layout_version() {
     let (pool, _container) = database().await.unwrap();
-    let lake = PostgresSingleCatalogMetadataWriter::from_lake(LakePool::in_schema(
-        pool.clone(),
-        "not_yet",
-    ))
-    .await
-    .unwrap();
-    assert_eq!(lake.data_path().await.unwrap(), None);
-    let lake = tokio::task::spawn_blocking(move || {
-        lake.initialize_schema().unwrap();
-        lake
+    let lake = LakePool::in_schema(pool.clone(), "not_yet");
+    let data_path = || PostgresSingleCatalogMetadataWriter::lake_data_path(&lake);
+    assert_eq!(data_path().await.unwrap(), None);
+    let writer = PostgresSingleCatalogMetadataWriter::from_lake(lake.clone())
+        .await
+        .unwrap();
+    let writer = tokio::task::spawn_blocking(move || {
+        writer.initialize_schema().unwrap();
+        writer
     })
     .await
     .unwrap();
     assert_eq!(
-        lake.data_path().await.unwrap(),
+        data_path().await.unwrap(),
         None,
         "created, but given no path"
     );
-    let lake = tokio::task::spawn_blocking(move || {
-        lake.set_data_path("s3://bucket/lake/").unwrap();
-        lake
-    })
+    tokio::task::spawn_blocking(move || writer.set_data_path("s3://bucket/lake/").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        data_path().await.unwrap().as_deref(),
+        Some("s3://bucket/lake/")
+    );
+
+    // A lake at an older layout version, which no writer opens until it is migrated,
+    // still tells where it keeps its data.
+    sqlx::query(
+        "UPDATE not_yet.ducklake_metadata SET value = '4' \
+         WHERE key = 'datafusion_ducklake_version' AND scope IS NULL",
+    )
+    .execute(&pool)
     .await
     .unwrap();
+    assert!(matches!(
+        PostgresSingleCatalogMetadataWriter::from_lake(lake.clone()).await,
+        Err(DuckLakeError::MigrationRequired(_))
+    ));
     assert_eq!(
-        lake.data_path().await.unwrap().as_deref(),
+        data_path().await.unwrap().as_deref(),
         Some("s3://bucket/lake/")
     );
 }

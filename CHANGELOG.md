@@ -61,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table's rows and deletes can be staged a chunk at a time and committed as one snapshot.
 - `MetadataProvider::list_table_changes` lists the snapshots that changed a table with their
   commit metadata, in one query; single-catalog layout version 5 indexes the catalog rows it reads.
+- On the PostgreSQL provider: `MetadataProvider::snapshot_kept` and `first_snapshots_missing`
+  (which snapshots a catalog keeps, and a window's first run of missing ones),
+  `list_table_row_changes` (the kept snapshots that inserted or removed a table's rows, newest or
+  oldest first as far as a `RowChangeLimit` reaches) and `snapshot_row_changes`, read in one
+  snapshot of the catalog.
+- `DuckLakeTable::changed_keys` reads each key a snapshot wrote or removed in a table, in key order
+  after a key and as far as a limit reaches, within a budget of work.
 
 ### Deprecated
 

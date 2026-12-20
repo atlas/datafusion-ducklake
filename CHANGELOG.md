@@ -84,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column takes a new column id and every other column keeps its id. The single-catalog
   PostgreSQL writer commits the changes with the table's rows and deletes in one snapshot,
   against the commit's expected base snapshot; the other writers refuse them as `Unsupported`.
+  A column added under the name of one the change ends is a new column, of any type, under a
+  new column id.
 
 ### Deprecated
 

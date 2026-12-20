@@ -1066,6 +1066,27 @@ struct AlteredTable {
     table_id: i64,
     columns: Vec<ColumnDef>,
     field_ids: Vec<i64>,
+    /// The columns, lowercased, that the change ends and adds again under their names.
+    readded: std::collections::HashSet<String>,
+}
+
+/// `columns` as a stage matches them to the table's live columns by name: a column of
+/// `readded`, which its change ends and adds again under its name, is no live column, so
+/// it is named as no column can be and takes a new id.
+fn matched_columns(
+    columns: &[ColumnDef],
+    readded: &std::collections::HashSet<String>,
+) -> Vec<ColumnDef> {
+    columns
+        .iter()
+        .cloned()
+        .map(|mut column| {
+            if readded.contains(&column.name.to_lowercase()) {
+                column.name = format!("\0{}", column.name);
+            }
+            column
+        })
+        .collect()
 }
 
 impl AlteredTable {
@@ -1558,17 +1579,22 @@ impl DuckLakeTableWriter {
         mode: WriteMode,
     ) -> Result<WriteSetupResult> {
         self.refuse_new_reserved_columns(schema_name, table_name, columns)?;
+        let altered = self.altered.as_ref().filter(|altered| {
+            altered.schema_name == schema_name && altered.table_name == table_name
+        });
+        let matched = altered.map(|altered| matched_columns(columns, &altered.readded));
         let mut setup = self.with_inlining_limit(|| {
-            self.metadata
-                .begin_write_transaction(schema_name, table_name, columns, mode)
+            self.metadata.begin_write_transaction(
+                schema_name,
+                table_name,
+                matched.as_deref().unwrap_or(columns),
+                mode,
+            )
         })?;
         if let Some(planned) = self.planned_base_snapshot {
             setup.base_snapshot_id = setup.base_snapshot_id.min(planned);
         }
-        if let Some(altered) = &self.altered
-            && altered.schema_name == schema_name
-            && altered.table_name == table_name
-        {
+        if let Some(altered) = altered {
             altered.take_columns(&mut setup, columns)?;
         }
         Ok(setup)
@@ -4366,8 +4392,11 @@ impl DuckLakeWriteTransaction<'_> {
     /// Each of `added`, which must be nullable, takes a new column id, and files
     /// written before read it as NULL. Each column named in `ended` gets an
     /// `end_snapshot`; its values stay in the files written before until they
-    /// expire. Every other column keeps its id, so every file of the table
-    /// still resolves its columns.
+    /// expire. A column of `added` may take the name of one in `ended`, as
+    /// `DROP COLUMN` and then `ADD COLUMN` in one DuckDB transaction do: it is
+    /// a new column, of any type, under a new column id, and files written
+    /// before read it as NULL. Every other column keeps its id, so every file
+    /// of the table still resolves its columns.
     ///
     /// Returns the table's schema after the changes. The table's later stages
     /// in this transaction, its rows and deletes, are staged with that schema
@@ -4413,10 +4442,16 @@ impl DuckLakeWriteTransaction<'_> {
                 return refuse(format!("column '{name}' is ended twice"));
             }
         }
+        // A name the change ends is free for a column it adds.
         let mut names = table_schema
             .fields()
             .iter()
+            .filter(|field| !ended_names.contains(field.name().as_str()))
             .map(|field| field.name().to_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        let ended_lowercase = ended_names
+            .iter()
+            .map(|name| name.to_lowercase())
             .collect::<std::collections::HashSet<_>>();
         for field in added {
             if !field.is_nullable() {
@@ -4456,14 +4491,34 @@ impl DuckLakeWriteTransaction<'_> {
                 "{schema_name}.{table_name}"
             )));
         }
-        let validation_schema = self
+        // A column added under the name of one the change ends is no live
+        // column: it keeps its own nullability, and is matched to no live
+        // column's id, under a name no column can have, so it takes a new id.
+        let readded = |name: &str| ended_lowercase.contains(&name.to_lowercase());
+        let validated = self
             .writer
             .validation_schema(schema_name, table_name, &after)?;
+        let validation_schema = Schema::new_with_metadata(
+            validated
+                .fields()
+                .iter()
+                .zip(after.fields())
+                .map(|(validated, own)| {
+                    if readded(own.name()) {
+                        Arc::clone(own)
+                    } else {
+                        Arc::clone(validated)
+                    }
+                })
+                .collect::<Vec<_>>(),
+            validated.metadata().clone(),
+        );
         let columns = arrow_schema_to_column_defs(&validation_schema)?;
+        let matched = matched_columns(&columns, &ended_lowercase);
         let setup = self.writer.begin_write_transaction(
             schema_name,
             table_name,
-            &columns,
+            &matched,
             WriteMode::Append,
         )?;
         if self.writes.iter().any(|staged| {
@@ -4513,6 +4568,23 @@ impl DuckLakeWriteTransaction<'_> {
             table_id: staged.write.table_id,
             columns: staged.write.columns.clone(),
             field_ids: staged.write.column_ids.clone(),
+            readded: staged
+                .write
+                .column_changes
+                .iter()
+                .flat_map(|changes| {
+                    let ended: std::collections::HashSet<String> = changes
+                        .ended
+                        .iter()
+                        .map(|name| name.to_lowercase())
+                        .collect();
+                    changes
+                        .added
+                        .iter()
+                        .map(|name| name.to_lowercase())
+                        .filter(move |name| ended.contains(name))
+                })
+                .collect(),
         }));
         std::borrow::Cow::Owned(writer)
     }

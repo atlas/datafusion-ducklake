@@ -4411,9 +4411,13 @@ impl DuckLakeWriteTransaction<'_> {
     /// `ADD COLUMN ... DEFAULT` records one), takes a new column id, and files
     /// and inlined rows written before read it as that literal, or NULL
     /// without one; no row is written for it. A write that omits the column
-    /// gives it NULL (no `default_value` is recorded). A literal must decode as
-    /// the column's type, and may not spell `NULL`, which DuckLake reads as no
-    /// default. Each column named in `ended` gets an
+    /// gives it NULL (no `default_value` is recorded). Only a VARCHAR,
+    /// BOOLEAN, integer or float column takes a literal; it must decode as the
+    /// column's stored type, a float as a finite one, and may not spell `NULL`,
+    /// which DuckLake reads as no default. The catalog keeps the decoded
+    /// value's own text (`TRUE` as `true`, `0.10` as `0.1`). Later stages of
+    /// the table in the same transaction write its rows with the columns after
+    /// the change. Each column named in `ended` gets an
     /// `end_snapshot`; its values stay in the files written before until they
     /// expire. A column of `added` may take the name of one in `ended`, as
     /// `DROP COLUMN` and then `ADD COLUMN` in one DuckDB transaction do: it is
@@ -4476,25 +4480,7 @@ impl DuckLakeWriteTransaction<'_> {
             .iter()
             .map(|name| name.to_lowercase())
             .collect::<std::collections::HashSet<_>>();
-        for (field, initial_default) in added {
-            if let Some(value) = initial_default {
-                if value.eq_ignore_ascii_case("NULL") {
-                    return refuse(format!(
-                        "the initial default of '{}' spells NULL, which DuckLake reads as none",
-                        field.name()
-                    ));
-                }
-                let data_type = match crate::geometry::is_geometry_field(field)? {
-                    true => DataType::Binary,
-                    false => field.data_type().clone(),
-                };
-                if crate::types::parse_ducklake_default_scalar(value, &data_type).is_none() {
-                    return refuse(format!(
-                        "the initial default '{value}' of '{}' is no {data_type}",
-                        field.name()
-                    ));
-                }
-            }
+        for (field, _) in added {
             if !field.is_nullable() {
                 return refuse(format!(
                     "an added column is nullable, and '{}' is not",
@@ -4558,7 +4544,13 @@ impl DuckLakeWriteTransaction<'_> {
         // The added columns come last, in order.
         let kept = columns.len() - added.len();
         for (column, (_, initial_default)) in columns[kept..].iter_mut().zip(added) {
-            column.initial_default.clone_from(initial_default);
+            column.initial_default = match initial_default {
+                Some(value) => match canonical_initial_default(column, value) {
+                    Ok(canonical) => Some(canonical),
+                    Err(why) => return refuse(why),
+                },
+                None => None,
+            };
         }
         let setup = self.writer.begin_write_transaction_ending(
             schema_name,
@@ -5258,16 +5250,80 @@ fn joinable(staged: &PreparedTableWrite, next: &PreparedTableWrite) -> Result<()
 /// types may differ in representation (`Utf8` for `Utf8View`) without
 /// changing the column, which `column_ids` and the DuckLake type pin.
 fn same_columns(a: &[ColumnDef], b: &[ColumnDef]) -> bool {
+    // An initial default is a column change's alone: a later stage of the
+    // table builds its columns from its rows' schema, which carries none.
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
             a.name == b.name
                 && a.ducklake_type == b.ducklake_type
                 && a.is_nullable == b.is_nullable
-                && a.initial_default == b.initial_default
                 && a.default_value == b.default_value
                 && a.default_value_type == b.default_value_type
                 && a.default_value_dialect == b.default_value_dialect
         })
+}
+
+/// The initial default `value` of the added `column`, as the catalog keeps it:
+/// the text of the value read as the column's stored DuckLake type, which every
+/// reader, DuckDB's included, decodes alike, and the column's statistics take.
+/// Only a VARCHAR, BOOLEAN, integer or finite floating-point column takes one; a
+/// value that spells NULL, which DuckLake reads as no default, or is no value of
+/// the column's type is refused.
+fn canonical_initial_default(
+    column: &ColumnDef,
+    value: &str,
+) -> std::result::Result<String, String> {
+    use datafusion::common::ScalarValue;
+    let name = &column.name;
+    if value.eq_ignore_ascii_case("NULL") {
+        return Err(format!(
+            "the initial default of '{name}' spells NULL, which DuckLake reads as none"
+        ));
+    }
+    let data_type = crate::types::ducklake_to_arrow_type(&column.ducklake_type)
+        .map_err(|error| format!("the type of '{name}': {error}"))?;
+    let unsupported = || {
+        format!(
+            "'{name}' is a {} column, which takes no initial default here",
+            column.ducklake_type
+        )
+    };
+    let refused = || {
+        format!(
+            "the initial default '{value}' of '{name}' is no {}",
+            column.ducklake_type
+        )
+    };
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            if column.ducklake_type.eq_ignore_ascii_case("varchar") =>
+        {
+            Ok(value.to_string())
+        },
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64 => {
+            let scalar = crate::types::parse_ducklake_default_scalar(value, &data_type)
+                .ok_or_else(refused)?;
+            match scalar {
+                ScalarValue::Float32(Some(number)) if !number.is_finite() => Err(refused()),
+                ScalarValue::Float64(Some(number)) if !number.is_finite() => Err(refused()),
+                ScalarValue::Float32(Some(number)) => Ok(number.to_string()),
+                ScalarValue::Float64(Some(number)) => Ok(number.to_string()),
+                scalar if scalar.is_null() => Err(refused()),
+                scalar => Ok(scalar.to_string()),
+            }
+        },
+        _ => Err(unsupported()),
+    }
 }
 
 /// Joins `next` to `staged`, which [`joinable`] accepted: rows and deletes
@@ -5295,8 +5351,16 @@ fn join(staged: &mut PreparedTableWrite, next: PreparedTableWrite) {
             StagedTableData::Inlined(batches)
         },
         (StagedTableData::None, data) => {
-            // The stage's columns are those of its rows.
-            write.columns = next_write.columns;
+            // The stage's columns are those of its rows, with the initial
+            // defaults a column change staged before them gave the columns
+            // it added, which a stage of rows carries none of.
+            let mut columns = next_write.columns;
+            for (column, staged) in columns.iter_mut().zip(&write.columns) {
+                if column.initial_default.is_none() {
+                    column.initial_default.clone_from(&staged.initial_default);
+                }
+            }
+            write.columns = columns;
             data
         },
         (data, _) => data,

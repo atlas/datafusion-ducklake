@@ -1137,9 +1137,10 @@ async fn a_required_column_added_again_nullable_takes_a_null_in_the_same_change(
 /// A column added with an initial default, as `ADD COLUMN ... DEFAULT` records
 /// one, reads as it in every row before it, whether in a file or inlined, as
 /// this crate's reader and DuckDB read them and as a filter on it finds them;
-/// no row is written for it, and a row written after it gives its own value.
-/// A default that spells NULL, or is no value of the column's type, is
-/// refused.
+/// no row is written for it, and a row staged after it in the same transaction
+/// gives its own values. The catalog keeps each default as its value's own
+/// text. A default that spells NULL, is no value of the column's type, or is
+/// of a column other than text, Boolean, integer or float is refused.
 #[cfg(feature = "metadata-duckdb")]
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
@@ -1182,20 +1183,31 @@ async fn an_added_column_reads_its_initial_default_in_the_rows_before_it() {
     assert_eq!(data_files(&pool).await.len(), 1);
     let base = head(&pool).await;
 
-    let refused = |default: &str, data_type: DataType| {
+    let refused = |default: &str, field: Field| {
         let mut altering = transaction(&writer, base, "refused");
         let staged = altering.stage_columns(
             "main",
             "t",
             &schema,
-            &[(Field::new("x", data_type, true), Some(default.to_string()))],
+            &[(field, Some(default.to_string()))],
             &[],
         );
         matches!(staged, Err(DuckLakeError::InvalidConfig(_)))
     };
-    assert!(refused("NULL", DataType::Utf8));
-    assert!(refused("null", DataType::Utf8));
-    assert!(refused("seven", DataType::Int64));
+    let x = |data_type: DataType| Field::new("x", data_type, true);
+    assert!(refused("NULL", x(DataType::Utf8)));
+    assert!(refused("null", x(DataType::Utf8)));
+    assert!(refused("seven", x(DataType::Int64)));
+    assert!(refused("inf", x(DataType::Float64)));
+    // Only text, Boolean, integer and float columns take one.
+    assert!(refused("2024-01-01", x(DataType::Date32)));
+    assert!(refused(
+        "POINT (1 2)",
+        x(DataType::Binary).with_metadata(std::collections::HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string()
+        )]))
+    ));
 
     let files = data_files(&pool).await;
     let mut adding = transaction(&writer, base, "add-defaulted");
@@ -1215,20 +1227,46 @@ async fn an_added_column_reads_its_initial_default_in_the_rows_before_it() {
                 ),
                 (
                     Field::new("ok", DataType::Boolean, true),
-                    Some("true".to_string()),
+                    Some("TRUE".to_string()),
                 ),
                 (
                     Field::new("ratio", DataType::Float64, true),
-                    Some("0.1".to_string()),
+                    Some("0.10".to_string()),
                 ),
                 (Field::new("none", DataType::Utf8, true), None),
             ],
             &[],
         )
         .unwrap();
+    // A row staged after the change, in the same transaction, gives its own
+    // values.
+    adding
+        .stage_write(
+            "main",
+            "t",
+            &after,
+            WriteMode::Append,
+            &[batch(
+                &after,
+                vec![
+                    Arc::new(Int64Array::from(vec![4])),
+                    Arc::new(StringArray::from(vec!["d"])),
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                    Arc::new(Int64Array::from(vec![8])),
+                    Arc::new(BooleanArray::from(vec![false])),
+                    Arc::new(Float64Array::from(vec![None])),
+                    Arc::new(StringArray::from(vec!["n"])),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
     adding.commit().await.unwrap();
     let added = head(&pool).await;
-    assert_eq!(data_files(&pool).await, files);
+    // The files before it are kept, and only the staged row is written.
+    let now = data_files(&pool).await;
+    assert_eq!(now[..files.len()], files[..]);
+    assert_eq!(now.len(), files.len() + 1);
     let recorded: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT column_name, initial_default, default_value FROM lake.ducklake_column
          WHERE begin_snapshot = $1 ORDER BY column_id",
@@ -1248,26 +1286,7 @@ async fn an_added_column_reads_its_initial_default_in_the_rows_before_it() {
         ]
     );
 
-    writer
-        .append_table(
-            "main",
-            "t",
-            &[batch(
-                &after,
-                vec![
-                    Arc::new(Int64Array::from(vec![4])),
-                    Arc::new(StringArray::from(vec!["d"])),
-                    Arc::new(StringArray::from(vec![None::<&str>])),
-                    Arc::new(Int64Array::from(vec![8])),
-                    Arc::new(BooleanArray::from(vec![false])),
-                    Arc::new(Float64Array::from(vec![None])),
-                    Arc::new(StringArray::from(vec!["n"])),
-                ],
-            )],
-        )
-        .await
-        .unwrap();
-    let written = head(&pool).await;
+    let written = added;
     let before = |id: i64, name: &str| {
         format!("id={id} name={name} label=it's score=7 ok=true ratio=0.1 none=NULL")
     };

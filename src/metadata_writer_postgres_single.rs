@@ -2613,9 +2613,11 @@ async fn finalize_table_snapshot(
 /// columns, returning the ids of the columns they end, each with every column
 /// nested in it. The live columns must be those the stage read: the ones it
 /// keeps, as `write.columns` and `write.column_ids` hold them, and the ones it
-/// ends. Otherwise, or when the table was dropped, the commit is refused as a
+/// ends, matched by type, parent and top-level nullability. Otherwise, or when
+/// the table was dropped, the commit is refused as a
 /// [`Conflict`](crate::DuckLakeError::Conflict). A column of the live
-/// partition key is not ended, as official refuses to drop one.
+/// partition key or sort key is not ended, and a column whose type the
+/// catalog's format does not hold is not added, as official refuses them.
 async fn validate_altered_table(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     write: &StagedTableWrite,
@@ -2623,12 +2625,15 @@ async fn validate_altered_table(
 ) -> Result<Vec<i64>> {
     use std::collections::HashMap;
 
-    let ended: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT end_snapshot FROM ducklake_table WHERE table_id = $1")
-            .bind(write.table_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    if !matches!(ended, Some(None)) {
+    // A rename ends the table's row and begins another under the same id.
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM ducklake_table
+         WHERE table_id = $1 AND end_snapshot IS NULL)",
+    )
+    .bind(write.table_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !live {
         return Err(crate::DuckLakeError::Conflict(format!(
             "table {} whose columns are changed is not live",
             write.table_id
@@ -2685,6 +2690,14 @@ async fn validate_altered_table(
             write.table_id
         )));
     }
+    if !changes.ended.is_empty() {
+        let keys: Vec<(String, String)> = sqlx::query_as(crate::sort::LIVE_SORT_KEYS_SQL_PG)
+            .bind(write.table_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        let names: Vec<&str> = changes.ended.iter().map(String::as_str).collect();
+        crate::sort::refuse_dropping_sort_columns(&keys, &names)?;
+    }
 
     // The columns the stage keeps: every staged column but the added ones and
     // the columns nested in them.
@@ -2730,8 +2743,10 @@ async fn validate_altered_table(
         let Some((column, kept_parent)) = kept.get(&column_id) else {
             return Err(conflict());
         };
+        // Nested nullability is not compared, as a data write's stage does not
+        // compare it.
         if !catalog_column_type_equal(&column_type, column)
-            || nullable.unwrap_or(true) != column.is_nullable
+            || (column.parent_index.is_none() && nullable.unwrap_or(true) != column.is_nullable)
             || parent != *kept_parent
         {
             return Err(conflict());
@@ -2743,6 +2758,12 @@ async fn validate_altered_table(
             parent_column: parent,
         });
     }
+    crate::metadata_writer::require_format_holds_new_columns(
+        &existing,
+        &proposed,
+        &write.column_ids,
+        crate::metadata_provider_postgres::catalog_inlined_system_columns(&mut **tx).await?,
+    )?;
     crate::metadata_writer_postgres::reject_new_reserved_columns(
         tx,
         None,
@@ -2757,8 +2778,9 @@ async fn validate_altered_table(
 /// Makes the column changes of `write` at `snapshot_id`, as official's
 /// `ALTER TABLE` does: ends the columns in `ended`, and their tags, and adds
 /// each added column, the columns nested in it included, under the column id
-/// the stage reserved for it and ordered by it. The table gets a new schema
-/// version. `write.columns` then are the table's live columns.
+/// the stage reserved for it and ordered by it, with the statistics the
+/// table's rows have for it. The table gets a new schema version.
+/// `write.columns` then are the table's live columns.
 async fn alter_columns_at_snapshot(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     snapshot_id: i64,
@@ -2788,6 +2810,7 @@ async fn alter_columns_at_snapshot(
     .await?;
     let proposed = catalog_column_defs(&write.columns)?;
     let mut added = vec![false; proposed.len()];
+    let mut added_ids = std::collections::BTreeSet::new();
     for (index, column) in proposed.iter().enumerate() {
         added[index] = match column.parent_index {
             Some(parent) => added[parent],
@@ -2797,6 +2820,7 @@ async fn alter_columns_at_snapshot(
             continue;
         }
         let column_id = write.column_ids[index];
+        added_ids.insert(column_id);
         sqlx::query(
             "INSERT INTO ducklake_column
              (column_id, table_id, column_name, column_type, column_order,
@@ -2816,6 +2840,16 @@ async fn alter_columns_at_snapshot(
         .bind(&column.default_value_type)
         .bind(&column.default_value_dialect)
         .execute(&mut **tx)
+        .await?;
+    }
+    if !added_ids.is_empty() {
+        crate::metadata_writer_postgres::write_added_field_stats(
+            tx,
+            write.table_id,
+            &proposed,
+            &write.column_ids,
+            &added_ids,
+        )
         .await?;
     }
     let schema_version = bump_schema_version(tx, snapshot_id).await?;

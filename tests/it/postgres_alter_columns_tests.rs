@@ -166,6 +166,28 @@ async fn read_at(pool: &PgPool, snapshot: i64) -> Vec<String> {
     rows(&batches)
 }
 
+/// A DuckDB session with the lake in `container` attached as `ours`, with
+/// the attach options `options`.
+#[cfg(feature = "metadata-duckdb")]
+async fn duckdb_attached(
+    container: &ContainerAsync<Postgres>,
+    options: &str,
+) -> duckdb::Connection {
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    crate::common::ensure_ducklake_installed();
+    let duckdb = duckdb::Connection::open_in_memory().unwrap();
+    duckdb
+        .execute_batch("INSTALL postgres; LOAD postgres; LOAD ducklake;")
+        .unwrap();
+    let dsn = format!("host=127.0.0.1 port={port} dbname=postgres user=postgres password=postgres");
+    duckdb
+        .execute_batch(&format!(
+            "ATTACH 'ducklake:postgres:{dsn}' AS ours (METADATA_SCHEMA '{LAKE}'{options})"
+        ))
+        .unwrap();
+    duckdb
+}
+
 /// `main.t` as DuckDB's `ducklake` extension reads it at `snapshot`, by id, in
 /// the form of [`rows`].
 #[cfg(feature = "metadata-duckdb")]
@@ -407,6 +429,31 @@ async fn each_snapshot_of_an_altered_table_reads_as_it_was() {
         versions,
         [altered.created, altered.added, altered.retyped, altered.readded]
     );
+
+    // An added column has statistics from its snapshot on, as official's
+    // `ADD COLUMN` writes them: the rows before read it as NULL.
+    let stats: Vec<(i64, Option<bool>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT column_id, contains_null, min_value, max_value
+         FROM lake.ducklake_table_column_stats WHERE table_id = $1 AND column_id = ANY($2)
+         ORDER BY column_id",
+    )
+    .bind(table)
+    .bind([score[0], name[1]])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stats,
+        [
+            (
+                score[0],
+                Some(true),
+                Some("20".to_string()),
+                Some("30".to_string())
+            ),
+            (name[1], Some(true), None, None),
+        ]
+    );
 }
 
 /// DuckDB attaches a lake our writer altered and reads each snapshot as this
@@ -416,22 +463,11 @@ async fn each_snapshot_of_an_altered_table_reads_as_it_was() {
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn duckdb_reads_each_snapshot_of_an_altered_table() {
     let (pool, container) = database().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
     let data = TempDir::new().unwrap();
     let writer = table_writer(&pool, &data, 0).await;
     let altered = alter_the_table(&pool, &writer).await;
 
-    crate::common::ensure_ducklake_installed();
-    let duckdb = duckdb::Connection::open_in_memory().unwrap();
-    duckdb
-        .execute_batch("INSTALL postgres; LOAD postgres; LOAD ducklake;")
-        .unwrap();
-    let dsn = format!("host=127.0.0.1 port={port} dbname=postgres user=postgres password=postgres");
-    duckdb
-        .execute_batch(&format!(
-            "ATTACH 'ducklake:postgres:{dsn}' AS ours (METADATA_SCHEMA '{LAKE}', READ_ONLY)"
-        ))
-        .unwrap();
+    let duckdb = duckdb_attached(&container, ", READ_ONLY").await;
     for snapshot in [altered.created, altered.added, altered.retyped, altered.readded] {
         assert_eq!(
             duckdb_read_at(&duckdb, snapshot),
@@ -448,7 +484,6 @@ async fn duckdb_reads_each_snapshot_of_an_altered_table() {
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn inlined_rows_commit_with_a_column_change() {
     let (pool, container) = database().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
     let data = TempDir::new().unwrap();
     let writer = table_writer(&pool, &data, 10).await;
     let schema = created();
@@ -493,17 +528,7 @@ async fn inlined_rows_commit_with_a_column_change() {
     let expected = ["id=1 score=NULL", "id=2 score=20"];
     assert_eq!(read_at(&pool, altered).await, expected);
 
-    crate::common::ensure_ducklake_installed();
-    let duckdb = duckdb::Connection::open_in_memory().unwrap();
-    duckdb
-        .execute_batch("INSTALL postgres; LOAD postgres; LOAD ducklake;")
-        .unwrap();
-    let dsn = format!("host=127.0.0.1 port={port} dbname=postgres user=postgres password=postgres");
-    duckdb
-        .execute_batch(&format!(
-            "ATTACH 'ducklake:postgres:{dsn}' AS ours (METADATA_SCHEMA '{LAKE}', READ_ONLY)"
-        ))
-        .unwrap();
+    let duckdb = duckdb_attached(&container, ", READ_ONLY").await;
     assert_eq!(duckdb_read_at(&duckdb, altered), expected);
     assert_eq!(duckdb_read_at(&duckdb, base), ["id=1 name=a"]);
 }
@@ -612,6 +637,173 @@ async fn stages_after_a_column_change_take_the_changed_columns() {
         "{again:?}"
     );
     altering.abort().await.unwrap();
+}
+
+/// A column change checks what official's `ALTER TABLE` checks: a column of
+/// the table's sort key is not ended, and a catalog of DuckLake 1.0 takes no
+/// column of a type only DuckLake 1.1 holds. The table keeps its columns.
+#[cfg(feature = "metadata-duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_column_change_official_refuses_is_refused() {
+    let (pool, container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let schema = created();
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &schema,
+                vec![Arc::new(Int64Array::from(vec![1])), Arc::new(StringArray::from(vec!["a"]))],
+            )],
+        )
+        .await
+        .unwrap();
+    duckdb_attached(&container, "")
+        .await
+        .execute_batch("ALTER TABLE ours.main.t SET SORTED BY (name)")
+        .unwrap();
+    let before = columns(&pool).await;
+
+    let mut ending = transaction(&writer, head(&pool).await, "end-name");
+    ending
+        .stage_columns("main", "t", &schema, &[], &["name"])
+        .unwrap();
+    let refused = ending.commit().await;
+    assert!(
+        matches!(&refused, Err(DuckLakeError::InvalidConfig(why)) if why.contains("sorted by")),
+        "{refused:?}"
+    );
+    assert_eq!(columns(&pool).await, before);
+
+    sqlx::query("UPDATE lake.ducklake_metadata SET value = '1.0' WHERE key = 'version'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut adding = transaction(&writer, head(&pool).await, "add-at");
+    adding
+        .stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[Field::new(
+                "at",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, Some("UTC".into())),
+                true,
+            )],
+            &[],
+        )
+        .unwrap();
+    let refused = adding.commit().await;
+    assert!(
+        matches!(&refused, Err(DuckLakeError::InvalidConfig(why))
+            if why.contains("DuckLake 1.0 does not support the TIMESTAMPTZ_NS type")),
+        "{refused:?}"
+    );
+    assert_eq!(columns(&pool).await, before);
+}
+
+/// A renamed table takes column changes: DuckDB's rename ends the table's
+/// row and begins another under the same id.
+#[cfg(feature = "metadata-duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_renamed_table_takes_column_changes() {
+    let (pool, container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let schema = created();
+    writer
+        .append_table(
+            "main",
+            "u",
+            &[batch(
+                &schema,
+                vec![Arc::new(Int64Array::from(vec![1])), Arc::new(StringArray::from(vec!["a"]))],
+            )],
+        )
+        .await
+        .unwrap();
+    duckdb_attached(&container, "")
+        .await
+        .execute_batch("ALTER TABLE ours.main.u RENAME TO t")
+        .unwrap();
+
+    let mut adding = transaction(&writer, head(&pool).await, "add-score");
+    adding
+        .stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[Field::new("score", DataType::Int64, true)],
+            &[],
+        )
+        .unwrap();
+    adding.commit().await.unwrap();
+    assert_eq!(
+        read_at(&pool, head(&pool).await).await,
+        ["id=1 name=a score=NULL"]
+    );
+}
+
+/// A column change compares the nullability of the table's top-level columns
+/// only, as a write of the table's rows does: a list whose items the stage
+/// reads as nullable is still the table's list.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_column_change_compares_top_level_nullability_only() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let list = |items_nullable: bool| {
+        let item = Arc::new(Field::new("item", DataType::Int64, items_nullable));
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("values", DataType::List(item), true),
+        ]))
+    };
+    let created = list(false);
+    let values = arrow::array::ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(
+        [Some([Some(1), Some(2)])],
+    );
+    let values = values
+        .into_data()
+        .into_builder()
+        .data_type(created.field(1).data_type().clone())
+        .build()
+        .unwrap();
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &created,
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(arrow::array::ListArray::from(values)),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+
+    let mut adding = transaction(&writer, head(&pool).await, "add-score");
+    adding
+        .stage_columns(
+            "main",
+            "t",
+            &list(true),
+            &[Field::new("score", DataType::Int64, true)],
+            &[],
+        )
+        .unwrap();
+    adding.commit().await.unwrap();
+    assert_eq!(
+        read_at(&pool, head(&pool).await).await,
+        ["id=1 values=[1, 2] score=NULL"]
+    );
 }
 
 /// `main.t` with a `name` of text and a struct `s` of one member, then a change

@@ -1070,25 +1070,6 @@ struct AlteredTable {
     readded: std::collections::HashSet<String>,
 }
 
-/// `columns` as a stage matches them to the table's live columns by name: a column of
-/// `readded`, which its change ends and adds again under its name, is no live column, so
-/// it is named as no column can be and takes a new id.
-fn matched_columns(
-    columns: &[ColumnDef],
-    readded: &std::collections::HashSet<String>,
-) -> Vec<ColumnDef> {
-    columns
-        .iter()
-        .cloned()
-        .map(|mut column| {
-            if readded.contains(&column.name.to_lowercase()) {
-                column.name = format!("\0{}", column.name);
-            }
-            column
-        })
-        .collect()
-}
-
 impl AlteredTable {
     /// Gives `setup`, of a later stage of the table with `columns`, the field
     /// ids the change gave the table's columns. A stage whose columns are not
@@ -1570,7 +1551,9 @@ impl DuckLakeTableWriter {
     }
 
     /// [`MetadataWriter::begin_write_transaction`], based at the planned
-    /// snapshot when one was set and is earlier.
+    /// snapshot when one was set and is earlier: a stage of a table whose
+    /// columns this transaction changes matches no column it adds again under
+    /// an ended one's name to that live column.
     fn begin_write_transaction(
         &self,
         schema_name: &str,
@@ -1578,17 +1561,36 @@ impl DuckLakeTableWriter {
         columns: &[ColumnDef],
         mode: WriteMode,
     ) -> Result<WriteSetupResult> {
+        let altered = self.altered.as_ref().filter(|altered| {
+            altered.schema_name == schema_name && altered.table_name == table_name
+        });
+        let no_column = std::collections::HashSet::new();
+        let ending = altered.map_or(&no_column, |altered| &altered.readded);
+        self.begin_write_transaction_ending(schema_name, table_name, columns, mode, ending)
+    }
+
+    /// [`Self::begin_write_transaction`] for a transaction that ends the live
+    /// columns `ending`, lowercased
+    /// ([`MetadataWriter::begin_write_transaction_ending`]).
+    fn begin_write_transaction_ending(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        columns: &[ColumnDef],
+        mode: WriteMode,
+        ending: &std::collections::HashSet<String>,
+    ) -> Result<WriteSetupResult> {
         self.refuse_new_reserved_columns(schema_name, table_name, columns)?;
         let altered = self.altered.as_ref().filter(|altered| {
             altered.schema_name == schema_name && altered.table_name == table_name
         });
-        let matched = altered.map(|altered| matched_columns(columns, &altered.readded));
         let mut setup = self.with_inlining_limit(|| {
-            self.metadata.begin_write_transaction(
+            self.metadata.begin_write_transaction_ending(
                 schema_name,
                 table_name,
-                matched.as_deref().unwrap_or(columns),
+                columns,
                 mode,
+                ending,
             )
         })?;
         if let Some(planned) = self.planned_base_snapshot {
@@ -2336,9 +2338,24 @@ impl DuckLakeTableWriter {
         table_name: &str,
         incoming_schema: &Schema,
     ) -> Result<Schema> {
-        let existing = self
-            .metadata
-            .get_table_column_nullability(schema_name, table_name)?;
+        // A table whose columns this transaction changes holds them as the
+        // change leaves them: a column added again under an ended one's name
+        // takes its own nullability, not the ended column's.
+        let altered = self.altered.as_ref().filter(|altered| {
+            altered.schema_name == schema_name && altered.table_name == table_name
+        });
+        let existing = match altered {
+            Some(altered) => Some(
+                altered
+                    .columns
+                    .iter()
+                    .map(|column| (column.name.clone(), column.is_nullable))
+                    .collect::<Vec<_>>(),
+            ),
+            None => self
+                .metadata
+                .get_table_column_nullability(schema_name, table_name)?,
+        };
         let Some(columns) = existing else {
             return Ok(incoming_schema.clone());
         };
@@ -4493,7 +4510,7 @@ impl DuckLakeWriteTransaction<'_> {
         }
         // A column added under the name of one the change ends is no live
         // column: it keeps its own nullability, and is matched to no live
-        // column's id, under a name no column can have, so it takes a new id.
+        // column's id, so it takes a new id.
         let readded = |name: &str| ended_lowercase.contains(&name.to_lowercase());
         let validated = self
             .writer
@@ -4514,12 +4531,12 @@ impl DuckLakeWriteTransaction<'_> {
             validated.metadata().clone(),
         );
         let columns = arrow_schema_to_column_defs(&validation_schema)?;
-        let matched = matched_columns(&columns, &ended_lowercase);
-        let setup = self.writer.begin_write_transaction(
+        let setup = self.writer.begin_write_transaction_ending(
             schema_name,
             table_name,
-            &matched,
+            &columns,
             WriteMode::Append,
+            &ended_lowercase,
         )?;
         if self.writes.iter().any(|staged| {
             (staged.write.table_id == setup.table_id

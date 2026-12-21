@@ -799,3 +799,83 @@ async fn a_column_ended_and_added_again_in_one_change_is_a_new_column() {
     #[cfg(not(feature = "metadata-duckdb"))]
     drop(container);
 }
+
+/// A NOT NULL column ended and added again under its name, nullable, in one
+/// change holds the new column's nullability for every later stage of the
+/// change: its rows may leave it null.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_required_column_added_again_nullable_takes_a_null_in_the_same_change() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &schema,
+                vec![Arc::new(Int64Array::from(vec![1])), Arc::new(StringArray::from(vec!["a"]))],
+            )],
+        )
+        .await
+        .unwrap();
+    let created = head(&pool).await;
+
+    let file = data_files(&pool).await.remove(0);
+    let mut replacing = transaction(&writer, created, "readd");
+    let after = replacing
+        .stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[Field::new("name", DataType::Utf8, true)],
+            &["name"],
+        )
+        .unwrap();
+    let delete = writer
+        .write_delete_file("main", "t", &file.1, &[0])
+        .await
+        .unwrap();
+    replacing
+        .stage_deletes(
+            "main",
+            "t",
+            &after,
+            &[DeleteFileEntry {
+                data_file_id: file.0,
+                expected_prev_delete_file: None,
+                delete,
+            }],
+            &[],
+        )
+        .unwrap();
+    replacing
+        .stage_write(
+            "main",
+            "t",
+            &after,
+            WriteMode::Append,
+            &[batch(
+                &after,
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(StringArray::from(vec![Some("a"), None])),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    replacing.commit().await.unwrap();
+    let replaced = head(&pool).await;
+
+    assert_eq!(read_at(&pool, created).await, ["id=1 name=a"]);
+    assert_eq!(
+        read_at(&pool, replaced).await,
+        ["id=1 name=a", "id=2 name=NULL"]
+    );
+}

@@ -4406,13 +4406,19 @@ impl DuckLakeWriteTransaction<'_> {
     /// Stages changes to the columns of the live table
     /// `schema_name.table_name`, read with the columns of `table_schema`, as
     /// DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them.
-    /// Each of `added`, which must be nullable, takes a new column id, and files
-    /// written before read it as NULL. Each column named in `ended` gets an
+    /// Each of `added`, a column, which must be nullable, and the literal its
+    /// rows before it read as (its `initial_default`, as
+    /// `ADD COLUMN ... DEFAULT` records one), takes a new column id, and files
+    /// and inlined rows written before read it as that literal, or NULL
+    /// without one; no row is written for it. A write that omits the column
+    /// gives it NULL (no `default_value` is recorded). A literal must decode as
+    /// the column's type, and may not spell `NULL`, which DuckLake reads as no
+    /// default. Each column named in `ended` gets an
     /// `end_snapshot`; its values stay in the files written before until they
     /// expire. A column of `added` may take the name of one in `ended`, as
     /// `DROP COLUMN` and then `ADD COLUMN` in one DuckDB transaction do: it is
     /// a new column, of any type, under a new column id, and files written
-    /// before read it as NULL. Every other column keeps its id, so every file
+    /// before read it as its own literal, or NULL. Every other column keeps its id, so every file
     /// of the table still resolves its columns.
     ///
     /// Returns the table's schema after the changes. The table's later stages
@@ -4435,7 +4441,7 @@ impl DuckLakeWriteTransaction<'_> {
         schema_name: &str,
         table_name: &str,
         table_schema: &Schema,
-        added: &[Field],
+        added: &[(Field, Option<String>)],
         ended: &[&str],
     ) -> Result<SchemaRef> {
         let refuse = |why: String| {
@@ -4470,7 +4476,25 @@ impl DuckLakeWriteTransaction<'_> {
             .iter()
             .map(|name| name.to_lowercase())
             .collect::<std::collections::HashSet<_>>();
-        for field in added {
+        for (field, initial_default) in added {
+            if let Some(value) = initial_default {
+                if value.eq_ignore_ascii_case("NULL") {
+                    return refuse(format!(
+                        "the initial default of '{}' spells NULL, which DuckLake reads as none",
+                        field.name()
+                    ));
+                }
+                let data_type = match crate::geometry::is_geometry_field(field)? {
+                    true => DataType::Binary,
+                    false => field.data_type().clone(),
+                };
+                if crate::types::parse_ducklake_default_scalar(value, &data_type).is_none() {
+                    return refuse(format!(
+                        "the initial default '{value}' of '{}' is no {data_type}",
+                        field.name()
+                    ));
+                }
+            }
             if !field.is_nullable() {
                 return refuse(format!(
                     "an added column is nullable, and '{}' is not",
@@ -4489,7 +4513,7 @@ impl DuckLakeWriteTransaction<'_> {
             .iter()
             .filter(|field| !ended_names.contains(field.name().as_str()))
             .cloned()
-            .chain(added.iter().map(|field| Arc::new(field.clone())))
+            .chain(added.iter().map(|(field, _)| Arc::new(field.clone())))
             .collect::<Vec<_>>();
         if fields.is_empty() {
             return refuse("a table keeps at least one column".to_string());
@@ -4530,7 +4554,12 @@ impl DuckLakeWriteTransaction<'_> {
                 .collect::<Vec<_>>(),
             validated.metadata().clone(),
         );
-        let columns = arrow_schema_to_column_defs(&validation_schema)?;
+        let mut columns = arrow_schema_to_column_defs(&validation_schema)?;
+        // The added columns come last, in order.
+        let kept = columns.len() - added.len();
+        for (column, (_, initial_default)) in columns[kept..].iter_mut().zip(added) {
+            column.initial_default.clone_from(initial_default);
+        }
         let setup = self.writer.begin_write_transaction_ending(
             schema_name,
             table_name,
@@ -4555,7 +4584,10 @@ impl DuckLakeWriteTransaction<'_> {
         prepared.write.columns = columns;
         prepared.write.column_ids = setup.field_ids;
         prepared.write.column_changes = Some(ColumnChanges {
-            added: added.iter().map(|field| field.name().clone()).collect(),
+            added: added
+                .iter()
+                .map(|(field, _)| field.name().clone())
+                .collect(),
             ended: ended.iter().map(|name| (*name).to_string()).collect(),
         });
         self.add_stage(prepared).map_err(|(error, _)| error)?;

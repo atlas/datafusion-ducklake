@@ -2613,7 +2613,8 @@ async fn finalize_table_snapshot(
 /// columns, returning the ids of the columns they end, each with every column
 /// nested in it. The live columns must be those the stage read: the ones it
 /// keeps, as `write.columns` and `write.column_ids` hold them, and the ones it
-/// ends, matched by type, parent and top-level nullability. Otherwise, or when
+/// ends, matched by type, parent and top-level nullability, the kept ones in
+/// their order among their siblings. Otherwise, or when
 /// the table was dropped, the commit is refused as a
 /// [`Conflict`](crate::DuckLakeError::Conflict). A column of the live
 /// partition key or sort key is not ended, and a column whose type the
@@ -2757,6 +2758,11 @@ async fn validate_altered_table(
             ducklake_type: column_type,
             parent_column: parent,
         });
+    }
+    // The stage keeps the live columns in their order, as an added column
+    // goes after them: a change that moved one would be another schema change.
+    if !crate::metadata_writer::keeps_sibling_order(&existing, &proposed, &write.column_ids) {
+        return Err(conflict());
     }
     crate::metadata_writer::require_format_holds_new_columns(
         &existing,

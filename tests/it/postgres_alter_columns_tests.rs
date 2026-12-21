@@ -221,6 +221,10 @@ fn duckdb_read_at(duckdb: &duckdb::Connection, snapshot: i64) -> Vec<String> {
     rows
 }
 
+/// `(column_id, contains_null, min_value, max_value)` of a column's table
+/// statistics.
+type ColumnStats = (i64, Option<bool>, Option<String>, Option<String>);
+
 /// The snapshots of [`alter_the_table`], and the rows the table holds at each.
 struct Altered {
     created: i64,
@@ -432,7 +436,7 @@ async fn each_snapshot_of_an_altered_table_reads_as_it_was() {
 
     // An added column has statistics from its snapshot on, as official's
     // `ADD COLUMN` writes them: the rows before read it as NULL.
-    let stats: Vec<(i64, Option<bool>, Option<String>, Option<String>)> = sqlx::query_as(
+    let stats: Vec<ColumnStats> = sqlx::query_as(
         "SELECT column_id, contains_null, min_value, max_value
          FROM lake.ducklake_table_column_stats WHERE table_id = $1 AND column_id = ANY($2)
          ORDER BY column_id",
@@ -804,4 +808,54 @@ async fn a_column_change_compares_top_level_nullability_only() {
         read_at(&pool, head(&pool).await).await,
         ["id=1 values=[1, 2] score=NULL"]
     );
+}
+
+/// A column change keeps the table's columns in their order: a stage that
+/// reads them in another order is refused, and the table keeps its columns
+/// and schema versions.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_column_change_reading_the_columns_out_of_order_is_refused() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let schema = created();
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &schema,
+                vec![Arc::new(Int64Array::from(vec![1])), Arc::new(StringArray::from(vec!["a"]))],
+            )],
+        )
+        .await
+        .unwrap();
+    let before = columns(&pool).await;
+    let versions = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM lake.ducklake_schema_versions")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let versions_before = versions().await;
+
+    let reordered = Schema::new(vec![schema.field(1).clone(), schema.field(0).clone()]);
+    let mut adding = transaction(&writer, head(&pool).await, "add-score");
+    adding
+        .stage_columns(
+            "main",
+            "t",
+            &reordered,
+            &[Field::new("score", DataType::Int64, true)],
+            &[],
+        )
+        .unwrap();
+    let refused = adding.commit().await;
+    assert!(
+        matches!(refused, Err(DuckLakeError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert_eq!(columns(&pool).await, before);
+    assert_eq!(versions().await, versions_before);
 }

@@ -173,9 +173,10 @@ impl MetadataProvider for OverlayBaseProvider {
         after: Option<i64>,
         through: Option<i64>,
         limit: Option<crate::metadata_provider::RowChangeLimit>,
+        messages: crate::metadata_provider::CommitMessages<'_>,
     ) -> Result<Vec<crate::metadata_provider::TableRowChange>> {
         self.inner
-            .list_table_row_changes(table_id, after, through, limit)
+            .list_table_row_changes(table_id, after, through, limit, messages)
     }
 
     fn snapshot_row_changes(

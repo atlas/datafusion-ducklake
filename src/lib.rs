@@ -192,10 +192,11 @@ pub use catalog_version::DuckLakeFormat;
 pub use delete_memo::DuckLakeReadOptions;
 pub use error::{DuckLakeError, TypeChangeOperation, TypeChangeWriteMode};
 pub use metadata_provider::{
-    ChangedDataFile, ChangedDeleteFile, ColumnTag, ConsistentRead, DuckLakeFileData,
-    DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData, DuckLakeTableFile, DuckLakeTag,
-    MetadataProvider, ObjectTag, RemovedRows, RowChangeLimit, RowsRemoved, SnapshotChangeMetadata,
-    SnapshotKept, SnapshotRowChanges, TableRowChange, TagObjectType, TagTarget,
+    ChangedDataFile, ChangedDeleteFile, ColumnTag, CommitMessages, ConsistentRead,
+    DuckLakeFileData, DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData,
+    DuckLakeTableFile, DuckLakeTag, MetadataProvider, ObjectTag, RemovedRows, RowChangeLimit,
+    RowsRemoved, SnapshotChangeMetadata, SnapshotKept, SnapshotRowChanges, TableRowChange,
+    TagObjectType, TagTarget,
 };
 pub use partition::{PartitionSpec, PartitionSpecColumn, PartitionTransform};
 pub use partition_counts::{PartitionCountUnknown, PartitionRowCount};

@@ -744,7 +744,7 @@ async fn deletes_and_updates_are_listed_as_changes_of_their_table() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
-    use datafusion_ducklake::{MetadataProvider, RowChangeLimit, RowsRemoved};
+    use datafusion_ducklake::{CommitMessages, MetadataProvider, RowChangeLimit, RowsRemoved};
 
     let (pool, _container) = database().await.unwrap();
     let data = TempDir::new().unwrap();
@@ -878,14 +878,65 @@ async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
     .await
     .unwrap();
 
+    // Some snapshots carry a commit message, as an application's alterations may.
+    sqlx::query(
+        "UPDATE lake.ducklake_snapshot_changes SET commit_message = 'marked'
+         WHERE snapshot_id = ANY($1)",
+    )
+    .bind(vec![rewritten, deleted_six, inlined_later])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let messaged = tokio::task::spawn_blocking({
+        let provider = provider(&pool);
+        move || {
+            (
+                provider
+                    .list_table_row_changes(
+                        table,
+                        Some(seeded),
+                        Some(inlined),
+                        Some(RowChangeLimit::Newest(2)),
+                        CommitMessages::Without("marked"),
+                    )
+                    .unwrap(),
+                provider
+                    .list_table_row_changes(
+                        table,
+                        Some(seeded),
+                        None,
+                        Some(RowChangeLimit::Oldest(2)),
+                        CommitMessages::Without("marked"),
+                    )
+                    .unwrap(),
+                provider
+                    .list_table_row_changes(
+                        table,
+                        Some(seeded),
+                        Some(inlined),
+                        None,
+                        CommitMessages::Only("marked"),
+                    )
+                    .unwrap(),
+            )
+        }
+    })
+    .await
+    .unwrap();
     let provider = provider(&pool);
     let listed = tokio::task::spawn_blocking(move || {
         (
             provider
-                .list_table_row_changes(table, None, None, None)
+                .list_table_row_changes(table, None, None, None, CommitMessages::Any)
                 .unwrap(),
             provider
-                .list_table_row_changes(table, Some(seeded), Some(inlined), None)
+                .list_table_row_changes(
+                    table,
+                    Some(seeded),
+                    Some(inlined),
+                    None,
+                    CommitMessages::Any,
+                )
                 .unwrap(),
             provider
                 .list_table_row_changes(
@@ -893,6 +944,7 @@ async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
                     Some(seeded),
                     Some(inlined),
                     Some(RowChangeLimit::Newest(2)),
+                    CommitMessages::Any,
                 )
                 .unwrap(),
             provider
@@ -901,10 +953,17 @@ async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
                     Some(seeded),
                     Some(inlined),
                     Some(RowChangeLimit::Oldest(2)),
+                    CommitMessages::Any,
                 )
                 .unwrap(),
             provider
-                .list_table_row_changes(table, Some(deleted), None, Some(RowChangeLimit::Oldest(3)))
+                .list_table_row_changes(
+                    table,
+                    Some(deleted),
+                    None,
+                    Some(RowChangeLimit::Oldest(3)),
+                    CommitMessages::Any,
+                )
                 .unwrap(),
         )
     })
@@ -962,5 +1021,19 @@ async fn a_flush_moving_deletes_removes_no_rows_and_a_delete_does() {
     assert_eq!(
         told(&listed.4),
         [(rewritten, false, Unknown), (appended, true, No), (deleted_six, false, Yes),]
+    );
+    // A snapshot a message leaves out is left out before the limit counts, from either
+    // end, and a snapshot with no message is never one a message admits alone.
+    assert_eq!(
+        told(&messaged.0),
+        [(appended, true, No), (inlined, false, Yes)]
+    );
+    assert_eq!(
+        told(&messaged.1),
+        [(deleted, false, Yes), (appended, true, No)]
+    );
+    assert_eq!(
+        told(&messaged.2),
+        [(rewritten, false, Unknown), (deleted_six, false, Yes)]
     );
 }

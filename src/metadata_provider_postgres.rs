@@ -2874,8 +2874,14 @@ impl MetadataProvider for PostgresMetadataProvider {
         after: Option<i64>,
         through: Option<i64>,
         limit: Option<crate::metadata_provider::RowChangeLimit>,
+        messages: crate::metadata_provider::CommitMessages<'_>,
     ) -> Result<Vec<crate::metadata_provider::TableRowChange>> {
-        use crate::metadata_provider::RowChangeLimit;
+        use crate::metadata_provider::{CommitMessages, RowChangeLimit};
+        let (message, only) = match messages {
+            CommitMessages::Any => (None, false),
+            CommitMessages::Without(message) => (Some(message), false),
+            CommitMessages::Only(message) => (Some(message), true),
+        };
         let (limit, newest) = match limit {
             Some(RowChangeLimit::Newest(limit)) => (Some(limit), true),
             Some(RowChangeLimit::Oldest(limit)) => (Some(limit), false),
@@ -2918,6 +2924,8 @@ impl MetadataProvider for PostgresMetadataProvider {
                       )
                       -- A cheap test first: only an entry naming the table's id is split.
                       AND strpos(changes_made, ':' || $1) > 0
+                      -- The snapshots the messages admit: a message missing is no match.
+                      AND ($5::TEXT IS NULL OR (commit_message IS NOT DISTINCT FROM $5) = $6)
                  ),
                  named AS (
                     SELECT snapshot_id,
@@ -2960,6 +2968,8 @@ impl MetadataProvider for PostgresMetadataProvider {
             .bind(after.unwrap_or(-1))
             .bind(through)
             .bind(limit)
+            .bind(message)
+            .bind(only)
             .fetch_all(&mut *tx)
             .await?;
             let mut changes = Vec::with_capacity(rows.len());

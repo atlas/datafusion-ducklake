@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow::array::{Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::*;
 use object_store::local::LocalFileSystem;
@@ -208,6 +208,8 @@ fn duckdb_read_at(duckdb: &duckdb::Connection, snapshot: i64) -> Vec<String> {
                 let value = match row.get_ref(index).unwrap() {
                     duckdb::types::ValueRef::Null => "NULL".to_string(),
                     duckdb::types::ValueRef::BigInt(value) => value.to_string(),
+                    duckdb::types::ValueRef::Boolean(value) => value.to_string(),
+                    duckdb::types::ValueRef::Double(value) => value.to_string(),
                     duckdb::types::ValueRef::Text(value) => {
                         String::from_utf8(value.to_vec()).unwrap()
                     },
@@ -279,7 +281,7 @@ async fn alter_the_table(pool: &PgPool, writer: &DuckLakeTableWriter) -> Altered
             "main",
             "t",
             &schema,
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &[],
         )
         .unwrap();
@@ -293,7 +295,7 @@ async fn alter_the_table(pool: &PgPool, writer: &DuckLakeTableWriter) -> Altered
             "main",
             "t",
             &schema,
-            &[Field::new("label", DataType::Utf8, true)],
+            &[(Field::new("label", DataType::Utf8, true), None)],
             &["name"],
         )
         .unwrap();
@@ -340,7 +342,7 @@ async fn alter_the_table(pool: &PgPool, writer: &DuckLakeTableWriter) -> Altered
             "main",
             "t",
             &schema,
-            &[Field::new("name", DataType::Utf8, true)],
+            &[(Field::new("name", DataType::Utf8, true), None)],
             &[],
         )
         .unwrap();
@@ -510,7 +512,7 @@ async fn inlined_rows_commit_with_a_column_change() {
             "main",
             "t",
             &schema,
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &["name"],
         )
         .unwrap();
@@ -564,7 +566,7 @@ async fn a_column_change_against_a_stale_snapshot_is_refused() {
             "main",
             "t",
             &schema,
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &["name"],
         )
         .unwrap();
@@ -581,7 +583,7 @@ async fn a_column_change_against_a_stale_snapshot_is_refused() {
             "main",
             "t",
             &schema,
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &[],
         )
         .unwrap();
@@ -618,7 +620,7 @@ async fn stages_after_a_column_change_take_the_changed_columns() {
             "main",
             "t",
             &schema,
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &[],
         )
         .unwrap();
@@ -633,7 +635,7 @@ async fn stages_after_a_column_change_take_the_changed_columns() {
         "main",
         "t",
         &schema,
-        &[Field::new("other", DataType::Int64, true)],
+        &[(Field::new("other", DataType::Int64, true), None)],
         &[],
     );
     assert!(
@@ -692,10 +694,13 @@ async fn a_column_change_official_refuses_is_refused() {
             "main",
             "t",
             &schema,
-            &[Field::new(
-                "at",
-                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, Some("UTC".into())),
-                true,
+            &[(
+                Field::new(
+                    "at",
+                    DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, Some("UTC".into())),
+                    true,
+                ),
+                None,
             )],
             &[],
         )
@@ -741,7 +746,7 @@ async fn a_renamed_table_takes_column_changes() {
             "main",
             "t",
             &schema,
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &[],
         )
         .unwrap();
@@ -799,7 +804,7 @@ async fn a_column_change_compares_top_level_nullability_only() {
             "main",
             "t",
             &list(true),
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &[],
         )
         .unwrap();
@@ -847,7 +852,7 @@ async fn a_column_change_reading_the_columns_out_of_order_is_refused() {
             "main",
             "t",
             &reordered,
-            &[Field::new("score", DataType::Int64, true)],
+            &[(Field::new("score", DataType::Int64, true), None)],
             &[],
         )
         .unwrap();
@@ -900,8 +905,11 @@ async fn replace_columns(pool: &PgPool, writer: &DuckLakeTableWriter) -> (i64, i
             "t",
             &schema,
             &[
-                Field::new("name", DataType::Int64, true),
-                Field::new("s", struct_of(vec![member("a"), member("b")]), true),
+                (Field::new("name", DataType::Int64, true), None),
+                (
+                    Field::new("s", struct_of(vec![member("a"), member("b")]), true),
+                    None,
+                ),
             ],
             &["name", "s"],
         )
@@ -1079,7 +1087,7 @@ async fn a_required_column_added_again_nullable_takes_a_null_in_the_same_change(
             "main",
             "t",
             &schema,
-            &[Field::new("name", DataType::Utf8, true)],
+            &[(Field::new("name", DataType::Utf8, true), None)],
             &["name"],
         )
         .unwrap();
@@ -1124,4 +1132,200 @@ async fn a_required_column_added_again_nullable_takes_a_null_in_the_same_change(
         read_at(&pool, replaced).await,
         ["id=1 name=a", "id=2 name=NULL"]
     );
+}
+
+/// A column added with an initial default, as `ADD COLUMN ... DEFAULT` records
+/// one, reads as it in every row before it, whether in a file or inlined, as
+/// this crate's reader and DuckDB read them and as a filter on it finds them;
+/// no row is written for it, and a row staged after it in the same transaction
+/// gives its own values. The catalog keeps each default as its value's own
+/// text. A default that spells NULL, is no value of the column's type, or is
+/// of a column other than text, Boolean, integer or float is refused.
+#[cfg(feature = "metadata-duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn an_added_column_reads_its_initial_default_in_the_rows_before_it() {
+    let (pool, container) = database().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 10).await;
+    let schema = created();
+    // Two rows in a file, then one inlined.
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    // DuckDB inlines a small insert; this crate's single-catalog writer writes files.
+    crate::common::ensure_ducklake_installed();
+    let duckdb = duckdb::Connection::open_in_memory().unwrap();
+    duckdb
+        .execute_batch("INSTALL postgres; LOAD postgres; LOAD ducklake;")
+        .unwrap();
+    let dsn = format!("host=127.0.0.1 port={port} dbname=postgres user=postgres password=postgres");
+    duckdb
+        .execute_batch(&format!(
+            "ATTACH 'ducklake:postgres:{dsn}' AS ours (METADATA_SCHEMA '{LAKE}');
+             INSERT INTO ours.main.t VALUES (3, 'c');
+             DETACH ours;"
+        ))
+        .unwrap();
+    // The third row is in no file: it is inlined.
+    assert_eq!(data_files(&pool).await.len(), 1);
+    let base = head(&pool).await;
+
+    let refused = |default: &str, field: Field| {
+        let mut altering = transaction(&writer, base, "refused");
+        let staged = altering.stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[(field, Some(default.to_string()))],
+            &[],
+        );
+        matches!(staged, Err(DuckLakeError::InvalidConfig(_)))
+    };
+    let x = |data_type: DataType| Field::new("x", data_type, true);
+    assert!(refused("NULL", x(DataType::Utf8)));
+    assert!(refused("null", x(DataType::Utf8)));
+    assert!(refused("seven", x(DataType::Int64)));
+    assert!(refused("inf", x(DataType::Float64)));
+    // Only text, Boolean, integer and float columns take one.
+    assert!(refused("2024-01-01", x(DataType::Date32)));
+    assert!(refused(
+        "POINT (1 2)",
+        x(DataType::Binary).with_metadata(std::collections::HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "geoarrow.wkb".to_string()
+        )]))
+    ));
+
+    let files = data_files(&pool).await;
+    let mut adding = transaction(&writer, base, "add-defaulted");
+    let after = adding
+        .stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[
+                (
+                    Field::new("label", DataType::Utf8, true),
+                    Some("it's".to_string()),
+                ),
+                (
+                    Field::new("score", DataType::Int64, true),
+                    Some("7".to_string()),
+                ),
+                (
+                    Field::new("ok", DataType::Boolean, true),
+                    Some("TRUE".to_string()),
+                ),
+                (
+                    Field::new("ratio", DataType::Float64, true),
+                    Some("0.10".to_string()),
+                ),
+                (Field::new("none", DataType::Utf8, true), None),
+            ],
+            &[],
+        )
+        .unwrap();
+    // A row staged after the change, in the same transaction, gives its own
+    // values.
+    adding
+        .stage_write(
+            "main",
+            "t",
+            &after,
+            WriteMode::Append,
+            &[batch(
+                &after,
+                vec![
+                    Arc::new(Int64Array::from(vec![4])),
+                    Arc::new(StringArray::from(vec!["d"])),
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                    Arc::new(Int64Array::from(vec![8])),
+                    Arc::new(BooleanArray::from(vec![false])),
+                    Arc::new(Float64Array::from(vec![None])),
+                    Arc::new(StringArray::from(vec!["n"])),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    adding.commit().await.unwrap();
+    let added = head(&pool).await;
+    // The files before it are kept, and only the staged row is written.
+    let now = data_files(&pool).await;
+    assert_eq!(now[..files.len()], files[..]);
+    assert_eq!(now.len(), files.len() + 1);
+    let recorded: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT column_name, initial_default, default_value FROM lake.ducklake_column
+         WHERE begin_snapshot = $1 ORDER BY column_id",
+    )
+    .bind(added)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded,
+        [
+            ("label".to_string(), Some("it's".to_string()), None),
+            ("score".to_string(), Some("7".to_string()), None),
+            ("ok".to_string(), Some("true".to_string()), None),
+            ("ratio".to_string(), Some("0.1".to_string()), None),
+            ("none".to_string(), None, None),
+        ]
+    );
+
+    let written = added;
+    let before = |id: i64, name: &str| {
+        format!("id={id} name={name} label=it's score=7 ok=true ratio=0.1 none=NULL")
+    };
+    let expected = [
+        before(1, "a"),
+        before(2, "b"),
+        before(3, "c"),
+        "id=4 name=d label=NULL score=8 ok=false ratio=NULL none=n".to_string(),
+    ];
+    assert_eq!(read_at(&pool, written).await, expected);
+
+    let catalog = DuckLakeCatalog::with_snapshot(Arc::new(provider(&pool)), written).unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_catalog("lake", Arc::new(catalog));
+    for (filter, ids) in [
+        ("label = 'it''s'", "1,2,3"),
+        ("label IS NULL", "4"),
+        ("score = 7", "1,2,3"),
+        ("score > 7", "4"),
+        ("ok", "1,2,3"),
+        ("ratio = 0.1", "1,2,3"),
+    ] {
+        let batches = ctx
+            .sql(&format!(
+                "SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) AS ids \
+                 FROM lake.main.t WHERE {filter}"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(rows(&batches), [format!("ids={ids}")], "where {filter}");
+    }
+
+    duckdb
+        .execute_batch(&format!(
+            "ATTACH 'ducklake:postgres:{dsn}' AS ours (METADATA_SCHEMA '{LAKE}', READ_ONLY)"
+        ))
+        .unwrap();
+    assert_eq!(duckdb_read_at(&duckdb, written), expected);
 }

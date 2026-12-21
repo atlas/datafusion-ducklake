@@ -545,6 +545,19 @@ pub enum RowChangeLimit {
     Oldest(usize),
 }
 
+/// Which snapshots [`MetadataProvider::list_table_row_changes`] reads, by their commit
+/// message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitMessages<'a> {
+    /// Every snapshot, whatever its message.
+    #[default]
+    Any,
+    /// Only snapshots whose message is not this one, a snapshot with no message among them.
+    Without(&'a str),
+    /// Only snapshots whose message is this one.
+    Only(&'a str),
+}
+
 /// A snapshot time, or a time given to resolve a snapshot by, as a UTC
 /// instant: `YYYY-MM-DD`, or a date and a time (` ` or `T` between them, an
 /// optional fraction) followed by an optional UTC offset (`Z`, ` UTC`, or
@@ -3221,7 +3234,8 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// removed some, with when it was committed and which it did, given in snapshot order:
     /// every one when `limit` is `None`, else as many as it says, the newest read newest
     /// first from `through` ([`RowChangeLimit::Newest`]) or the oldest read oldest first
-    /// from `after` ([`RowChangeLimit::Oldest`]).
+    /// from `after` ([`RowChangeLimit::Oldest`]). Only snapshots whose commit message
+    /// `messages` admits are read, chosen within the window before the limit counts.
     ///
     /// Inserts are told by the change ledger (`inserted_into_table`, `inlined_insert`),
     /// which no flush or compaction writes, and so is deleting inlined rows
@@ -3244,6 +3258,7 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
         _after: Option<i64>,
         _through: Option<i64>,
         _limit: Option<RowChangeLimit>,
+        _messages: CommitMessages<'_>,
     ) -> Result<Vec<TableRowChange>> {
         Err(DuckLakeError::Unsupported(
             "listing a table's row changes is not supported by this backend".to_string(),

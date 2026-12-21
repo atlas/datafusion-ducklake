@@ -409,7 +409,8 @@ Maintenance and `DROP TABLE` are driven through the Rust API (`maintenance` modu
 `MetadataWriter`), not SQL DDL. So are a table's column changes on single-catalog PostgreSQL:
 `DuckLakeWriteTransaction::stage_columns` adds nullable columns and ends columns as DuckLake's
 `ADD COLUMN` and `DROP COLUMN` record them, committed with the table's rows and deletes in one
-snapshot.
+snapshot. A column it adds under the name of one it ends is a new column with a new column id, as
+`DROP COLUMN` and then `ADD COLUMN` of that name in one DuckDB transaction record it.
 
 ### Parquet writer defaults
 

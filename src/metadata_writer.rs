@@ -6821,6 +6821,28 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
         mode: WriteMode,
     ) -> Result<WriteSetupResult>;
 
+    /// [`Self::begin_write_transaction`] for a transaction that ends the live
+    /// columns `ending`, lowercased: a column of `columns` under one of their
+    /// names is no live column, so it takes a new id and is held to none of the
+    /// ended column's rules. Only the single-catalog PostgreSQL writer ends
+    /// columns in a write's transaction; the others refuse a non-empty
+    /// `ending` as [`Unsupported`](crate::DuckLakeError::Unsupported).
+    fn begin_write_transaction_ending(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        columns: &[ColumnDef],
+        mode: WriteMode,
+        ending: &std::collections::HashSet<String>,
+    ) -> Result<WriteSetupResult> {
+        if !ending.is_empty() {
+            return Err(DuckLakeError::Unsupported(
+                "ending columns in a write's transaction".to_string(),
+            ));
+        }
+        self.begin_write_transaction(schema_name, table_name, columns, mode)
+    }
+
     /// The catalog id this writer is scoped to, when the backend has a notion
     /// of catalogs (multicatalog Postgres). Single-catalog backends (SQLite)
     /// return `None`, which keeps `DuckLakeTableWriter` from inserting a

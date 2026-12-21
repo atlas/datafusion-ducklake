@@ -4762,6 +4762,23 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         columns: &[ColumnDef],
         mode: WriteMode,
     ) -> Result<WriteSetupResult> {
+        self.begin_write_transaction_ending(
+            schema_name,
+            table_name,
+            columns,
+            mode,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    fn begin_write_transaction_ending(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        columns: &[ColumnDef],
+        mode: WriteMode,
+        ending: &std::collections::HashSet<String>,
+    ) -> Result<WriteSetupResult> {
         validate_name(schema_name, "Schema")?;
         validate_name(table_name, "Table")?;
         if columns.is_empty() {
@@ -4860,6 +4877,30 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                     parent_column,
                 });
             }
+            // A column the transaction ends, and each column nested in one, is
+            // no live column for the columns it adds.
+            let mut ended_ids: std::collections::HashSet<i64> = existing_catalog_columns
+                .iter()
+                .filter(|column| {
+                    column.parent_column.is_none() && ending.contains(&column.name.to_lowercase())
+                })
+                .map(|column| column.column_id)
+                .collect();
+            loop {
+                let nested: Vec<i64> = existing_catalog_columns
+                    .iter()
+                    .filter(|column| {
+                        !ended_ids.contains(&column.column_id)
+                            && column.parent_column.is_some_and(|parent| ended_ids.contains(&parent))
+                    })
+                    .map(|column| column.column_id)
+                    .collect();
+                if nested.is_empty() {
+                    break;
+                }
+                ended_ids.extend(nested);
+            }
+            existing_catalog_columns.retain(|column| !ended_ids.contains(&column.column_id));
             let field_ids =
                 assign_column_ids(&catalog_columns, &existing_catalog_columns, &fresh_ids)?;
 

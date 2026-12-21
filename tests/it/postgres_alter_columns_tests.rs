@@ -859,3 +859,269 @@ async fn a_column_change_reading_the_columns_out_of_order_is_refused() {
     assert_eq!(columns(&pool).await, before);
     assert_eq!(versions().await, versions_before);
 }
+
+/// `main.t` with a `name` of text and a struct `s` of one member, then a change
+/// that ends both and adds them again, `name` an integer and `s` of two
+/// members, rewriting the table's one row in the same snapshot.
+async fn replace_columns(pool: &PgPool, writer: &DuckLakeTableWriter) -> (i64, i64) {
+    let member = |name: &str| Field::new(name, DataType::Int64, true);
+    let struct_of = |members: Vec<Field>| DataType::Struct(members.into());
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("s", struct_of(vec![member("a")]), true),
+    ]));
+    let s = arrow::array::StructArray::from(vec![(
+        Arc::new(member("a")),
+        Arc::new(Int64Array::from(vec![7])) as Arc<dyn Array>,
+    )]);
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(StringArray::from(vec!["8"])),
+                    Arc::new(s),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    let created = head(pool).await;
+
+    let file = data_files(pool).await.remove(0);
+    let mut replacing = transaction(writer, created, "replace");
+    let schema = replacing
+        .stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[
+                Field::new("name", DataType::Int64, true),
+                Field::new("s", struct_of(vec![member("a"), member("b")]), true),
+            ],
+            &["name", "s"],
+        )
+        .unwrap();
+    let delete = writer
+        .write_delete_file("main", "t", &file.1, &[0])
+        .await
+        .unwrap();
+    replacing
+        .stage_deletes(
+            "main",
+            "t",
+            &schema,
+            &[DeleteFileEntry {
+                data_file_id: file.0,
+                expected_prev_delete_file: None,
+                delete,
+            }],
+            &[],
+        )
+        .unwrap();
+    let s = arrow::array::StructArray::from(vec![
+        (
+            Arc::new(member("a")),
+            Arc::new(Int64Array::from(vec![7])) as Arc<dyn Array>,
+        ),
+        (
+            Arc::new(member("b")),
+            Arc::new(Int64Array::from(vec![9])) as Arc<dyn Array>,
+        ),
+    ]);
+    replacing
+        .stage_write(
+            "main",
+            "t",
+            &schema,
+            WriteMode::Append,
+            &[batch(
+                &schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(Int64Array::from(vec![8])),
+                    Arc::new(s),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    replacing.commit().await.unwrap();
+    (created, head(pool).await)
+}
+
+/// A column ended and added again under its name in one change is a new
+/// column under a new id, of another type, its nested members included, and
+/// every other column keeps its id: each snapshot reads as it was, to this
+/// crate's reader and to DuckDB.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_column_ended_and_added_again_in_one_change_is_a_new_column() {
+    let (pool, container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let before = columns(&pool).await;
+    assert!(before.is_empty());
+    let (created, replaced) = replace_columns(&pool, &writer).await;
+
+    assert_eq!(read_at(&pool, created).await, ["id=1 name=8 s={a: 7}"]);
+    assert_eq!(
+        read_at(&pool, replaced).await,
+        ["id=1 name=8 s={a: 7, b: 9}"]
+    );
+
+    let columns = columns(&pool).await;
+    let versions = |name: &str| {
+        columns
+            .iter()
+            .filter(|column| column.0 == name)
+            .map(|column| (column.2, column.3))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions("id"), [(created, None)]);
+    for name in ["name", "s", "a"] {
+        assert_eq!(
+            versions(name),
+            [(created, Some(replaced)), (replaced, None)],
+            "{name}"
+        );
+    }
+    assert_eq!(versions("b"), [(replaced, None)]);
+    let ids: std::collections::HashSet<i64> = columns.iter().map(|column| column.1).collect();
+    assert_eq!(
+        ids.len(),
+        columns.len(),
+        "every column version has its own id"
+    );
+
+    #[cfg(feature = "metadata-duckdb")]
+    {
+        let port = container.get_host_port_ipv4(5432).await.unwrap();
+        crate::common::ensure_ducklake_installed();
+        let duckdb = duckdb::Connection::open_in_memory().unwrap();
+        duckdb
+            .execute_batch("INSTALL postgres; LOAD postgres; LOAD ducklake;")
+            .unwrap();
+        let dsn =
+            format!("host=127.0.0.1 port={port} dbname=postgres user=postgres password=postgres");
+        duckdb
+            .execute_batch(&format!(
+                "ATTACH 'ducklake:postgres:{dsn}' AS ours (METADATA_SCHEMA '{LAKE}', READ_ONLY)"
+            ))
+            .unwrap();
+        let read = |snapshot: i64| -> (String, String, String) {
+            duckdb
+                .query_row(
+                    &format!(
+                        "SELECT typeof(name), name::VARCHAR, s::VARCHAR
+                         FROM ours.main.t AT (VERSION => {snapshot})"
+                    ),
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            read(created),
+            (
+                "VARCHAR".to_string(),
+                "8".to_string(),
+                "{'a': 7}".to_string()
+            )
+        );
+        assert_eq!(
+            read(replaced),
+            (
+                "BIGINT".to_string(),
+                "8".to_string(),
+                "{'a': 7, 'b': 9}".to_string()
+            )
+        );
+    }
+    #[cfg(not(feature = "metadata-duckdb"))]
+    drop(container);
+}
+
+/// A NOT NULL column ended and added again under its name, nullable, in one
+/// change holds the new column's nullability for every later stage of the
+/// change: its rows may leave it null.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_required_column_added_again_nullable_takes_a_null_in_the_same_change() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &schema,
+                vec![Arc::new(Int64Array::from(vec![1])), Arc::new(StringArray::from(vec!["a"]))],
+            )],
+        )
+        .await
+        .unwrap();
+    let created = head(&pool).await;
+
+    let file = data_files(&pool).await.remove(0);
+    let mut replacing = transaction(&writer, created, "readd");
+    let after = replacing
+        .stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[Field::new("name", DataType::Utf8, true)],
+            &["name"],
+        )
+        .unwrap();
+    let delete = writer
+        .write_delete_file("main", "t", &file.1, &[0])
+        .await
+        .unwrap();
+    replacing
+        .stage_deletes(
+            "main",
+            "t",
+            &after,
+            &[DeleteFileEntry {
+                data_file_id: file.0,
+                expected_prev_delete_file: None,
+                delete,
+            }],
+            &[],
+        )
+        .unwrap();
+    replacing
+        .stage_write(
+            "main",
+            "t",
+            &after,
+            WriteMode::Append,
+            &[batch(
+                &after,
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(StringArray::from(vec![Some("a"), None])),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+    replacing.commit().await.unwrap();
+    let replaced = head(&pool).await;
+
+    assert_eq!(read_at(&pool, created).await, ["id=1 name=a"]);
+    assert_eq!(
+        read_at(&pool, replaced).await,
+        ["id=1 name=a", "id=2 name=NULL"]
+    );
+}

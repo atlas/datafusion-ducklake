@@ -2801,7 +2801,7 @@ pub(crate) fn staged_columns_match(
 
 /// Whether the proposed columns keep the live ones (`existing`, ordered by
 /// `column_order`) in their order among their siblings.
-fn keeps_sibling_order(
+pub(crate) fn keeps_sibling_order(
     existing: &[ExistingCatalogColumn],
     proposed: &[CatalogColumnDef],
     field_ids: &[i64],

@@ -107,7 +107,7 @@ use crate::keyed_mutation::position_log::{FilePositions, MergedPositions, NextFi
 use crate::keyed_mutation::{Recorded, from_df, record_positions, spilling_position_log};
 use crate::metadata_provider::{DuckLakeTableColumn, DuckLakeTableFile};
 use crate::metadata_writer::{DroppedDataFile, InlinedRowRef, StagedTableData};
-use crate::table::{DuckLakeTable, rewrite_output_schema, rewrite_scanned_batch};
+use crate::table::{DuckLakeTable, rewrite_output_schema, rewrite_scanned_batch, with_batch_size};
 use crate::table_writer::DuckLakeTableWriter;
 
 /// How [`DuckLakeTable::restore_rows_to_with`] reads. The default reads as
@@ -1109,7 +1109,7 @@ async fn row_count(
 /// not applied: the positions include rows deleted since. `file` need not be
 /// live at `table`'s snapshot. The positions are held until the stream ends.
 /// With `batch_target_bytes`, the file is read in batches of about that many
-/// bytes ([`file_batch_rows`]); without it, of the session's batch size.
+/// bytes ([`DuckLakeTable::file_batch_rows`]); without it, of the session's batch size.
 fn file_rows<'a>(
     table: &'a DuckLakeTable,
     state: &'a dyn Session,
@@ -1129,7 +1129,7 @@ fn file_rows<'a>(
             .await?;
         let context = match batch_target_bytes {
             Some(target) => {
-                let rows = file_batch_rows(table, state, &unmasked, target).await?;
+                let rows = table.file_batch_rows(state, &unmasked, target).await?;
                 with_batch_size(state, rows)
             },
             None => state.task_ctx(),
@@ -1163,37 +1163,6 @@ fn file_rows<'a>(
     })
     .try_flatten()
     .boxed()
-}
-
-/// The rows of `file` that take about `target` bytes, by the widest row its
-/// footer records: at least one, at most the session's batch size.
-async fn file_batch_rows(
-    table: &DuckLakeTable,
-    state: &dyn Session,
-    file: &DuckLakeTableFile,
-    target: usize,
-) -> DataFusionResult<usize> {
-    let session = state.config().batch_size().max(1);
-    let widest = table.data_file_widest_row(state, &file.file).await?;
-    if widest == 0 {
-        return Ok(session);
-    }
-    Ok((target / widest).clamp(1, session))
-}
-
-/// `state`'s task context, reading batches of `rows` rows.
-fn with_batch_size(state: &dyn Session, rows: usize) -> Arc<datafusion::execution::TaskContext> {
-    let task = state.task_ctx();
-    Arc::new(datafusion::execution::TaskContext::new(
-        task.task_id(),
-        task.session_id(),
-        task.session_config().clone().with_batch_size(rows),
-        task.scalar_functions().clone(),
-        task.higher_order_functions().clone(),
-        task.aggregate_functions().clone(),
-        task.window_functions().clone(),
-        task.runtime_env(),
-    ))
 }
 
 /// The trailing `rowid` column of a `[physical columns..., rowid]` batch.

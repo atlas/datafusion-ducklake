@@ -1175,6 +1175,63 @@ pub(crate) async fn fetch_parquet_metadata(
     Ok(metadata)
 }
 
+/// The batch size [`DuckLakeTable::matching_rows_within`] reads a file in,
+/// in bytes of its widest row: 8 MiB.
+#[cfg(feature = "write")]
+pub const MATCHED_BATCH_BYTES: usize = 8 << 20;
+
+/// `state`'s task context, reading batches of `rows` rows.
+#[cfg(feature = "write")]
+pub(crate) fn with_batch_size(
+    state: &dyn Session,
+    rows: usize,
+) -> Arc<datafusion::execution::TaskContext> {
+    let task = state.task_ctx();
+    Arc::new(datafusion::execution::TaskContext::new(
+        task.task_id(),
+        task.session_id(),
+        task.session_config().clone().with_batch_size(rows),
+        task.scalar_functions().clone(),
+        task.higher_order_functions().clone(),
+        task.aggregate_functions().clone(),
+        task.window_functions().clone(),
+        task.runtime_env(),
+    ))
+}
+
+/// The bytes of the buffers `batch` holds, by their allocations' capacity,
+/// each allocation once: one already in `seen` is not counted again, and
+/// every one counted is added to it.
+#[cfg(feature = "write")]
+fn held_bytes(batch: &RecordBatch, seen: &mut HashSet<usize>) -> usize {
+    fn buffer(buffer: &arrow::buffer::Buffer, seen: &mut HashSet<usize>) -> usize {
+        if seen.insert(buffer.data_ptr().as_ptr() as usize) {
+            buffer.capacity()
+        } else {
+            0
+        }
+    }
+    fn data_bytes(data: &arrow::array::ArrayData, seen: &mut HashSet<usize>) -> usize {
+        let own: usize = data
+            .buffers()
+            .iter()
+            .chain(data.nulls().map(|nulls| nulls.buffer()))
+            .map(|held| buffer(held, seen))
+            .sum();
+        let children: usize = data
+            .child_data()
+            .iter()
+            .map(|child| data_bytes(child, seen))
+            .sum();
+        own + children
+    }
+    batch
+        .columns()
+        .iter()
+        .map(|column| data_bytes(&column.to_data(), seen))
+        .sum()
+}
+
 /// `array` in buffers of its own size, when it holds less than half of the
 /// buffers it shares: a filter that keeps every row of a reader's batch
 /// returns it whole, buffers sized for a full batch included, so a few rows
@@ -3544,6 +3601,23 @@ impl DuckLakeTable {
         Ok(facts.row_count)
     }
 
+    /// The rows of `file` that take about `target` bytes, by the widest row
+    /// its footer records: at least one, at most the session's batch size.
+    #[cfg(feature = "write")]
+    pub(crate) async fn file_batch_rows(
+        &self,
+        state: &dyn Session,
+        file: &DuckLakeTableFile,
+        target: usize,
+    ) -> DataFusionResult<usize> {
+        let session = state.config().batch_size().max(1);
+        let widest = self.data_file_widest_row(state, &file.file).await?;
+        if widest == 0 {
+            return Ok(session);
+        }
+        Ok((target / widest).clamp(1, session))
+    }
+
     /// The most bytes a row of data file `file` takes decoded, by its
     /// footer (kept in the session's file-metadata cache): of its row
     /// groups, the largest estimate per row, each column chunk taken at its
@@ -3551,7 +3625,7 @@ impl DuckLakeTable {
     /// before encoding, where the writer recorded them, else its
     /// uncompressed size, and a 4-byte offset each). 0 for a file of no
     /// rows.
-    #[cfg(feature = "restore")]
+    #[cfg(feature = "write")]
     pub(crate) async fn data_file_widest_row(
         &self,
         state: &dyn Session,
@@ -3722,6 +3796,55 @@ impl DuckLakeTable {
         state: &dyn Session,
         predicate: &Arc<dyn PhysicalExpr>,
     ) -> DataFusionResult<Vec<MatchedRows>> {
+        match self.matching_rows_up_to(state, predicate, None).await? {
+            RowsWithin::Rows {
+                files,
+                ..
+            } => Ok(files),
+            RowsWithin::TooLarge => unreachable!("an unbounded read is never too large"),
+        }
+    }
+
+    /// [`Self::matching_rows`] stopping once an estimate of what it holds
+    /// passes `max_bytes`.
+    ///
+    /// The read takes one batch at a time, one partition after another, each
+    /// file in batches of about [`MATCHED_BATCH_BYTES`] by the widest row its
+    /// footer records, and estimates the decoded bytes it holds as it goes:
+    /// the buffers its rows hold, by allocation, each once however many
+    /// batches share it (as the batches of a dictionary-encoded column share
+    /// its dictionary), the rows kept of a batch copied to buffers of their own
+    /// size where they hold less than half of the batch's; each row's position
+    /// at 8 bytes; the deletes the file already masks, and their copy, at
+    /// twice their entries' size; and, for a file read in more than one batch,
+    /// the copy that joins them, at the size of the batches before it is made.
+    ///
+    /// Once the estimate passes `max_bytes` the read stops with
+    /// [`RowsWithin::TooLarge`], without reading the batches and files after
+    /// it, so the memory it takes stays within a small factor of the budget.
+    /// Otherwise it answers [`RowsWithin::Rows`]: the files of
+    /// [`Self::matching_rows`], and the most the estimate reached.
+    #[cfg(feature = "write")]
+    pub async fn matching_rows_within(
+        &self,
+        state: &dyn Session,
+        predicate: &Arc<dyn PhysicalExpr>,
+        max_bytes: usize,
+    ) -> DataFusionResult<RowsWithin> {
+        self.matching_rows_up_to(state, predicate, Some(max_bytes))
+            .await
+    }
+
+    #[cfg(feature = "write")]
+    async fn matching_rows_up_to(
+        &self,
+        state: &dyn Session,
+        predicate: &Arc<dyn PhysicalExpr>,
+        max_bytes: Option<usize>,
+    ) -> DataFusionResult<RowsWithin> {
+        const POSITION: usize = std::mem::size_of::<i64>();
+        // A hashed entry's cost, as a multiple of its size: its table's slack.
+        const HASHED: usize = 2;
         let inlined =
             self.provider
                 .get_inlined_data(self.table_id, self.snapshot_id, &self.columns)?;
@@ -3734,7 +3857,11 @@ impl DuckLakeTable {
         }
         let inlined_deletes = self.inlined_deletes_by_file()?;
         let out_schema = rewrite_output_schema(&self.physical_schema);
+        let past = |bytes: usize| max_bytes.is_some_and(|max_bytes| bytes > max_bytes);
         let mut matched = Vec::new();
+        // What the files read so far hold, and the most held at once.
+        let mut held = 0_usize;
+        let mut peak = 0_usize;
         for file in self
             .files_matching(predicate)
             .map_err(|error| DataFusionError::External(Box::new(error)))?
@@ -3747,42 +3874,113 @@ impl DuckLakeTable {
                     Some(predicate),
                 )
                 .await?;
-            let batches =
-                datafusion::physical_plan::collect(Arc::clone(&scan.scan), state.task_ctx())
-                    .await?;
+            let rows_per_batch = self
+                .file_batch_rows(state, &file, MATCHED_BATCH_BYTES)
+                .await?;
+            let context = with_batch_size(state, rows_per_batch);
+            // The deletes the file already masks, held while it is read.
+            let masks = scan
+                .existing_parquet_deletes
+                .capacity()
+                .saturating_mul(HASHED * std::mem::size_of::<(i64, Option<i64>)>());
+            if past(held.saturating_add(masks)) {
+                return Ok(RowsWithin::TooLarge);
+            }
+            peak = peak.max(held.saturating_add(masks));
+            // The buffers this file's batches hold, which no other file's share.
+            let mut seen = HashSet::new();
+            let mut file_bytes = 0_usize;
             let mut rows = Vec::new();
             let mut positions = Vec::new();
-            for batch in &batches {
-                let Some(rewritten) = rewrite_scanned_batch(
-                    &self.physical_schema,
-                    &out_schema,
-                    &scan,
-                    batch,
-                    Some(predicate),
-                    &[],
-                )?
-                else {
-                    continue;
-                };
-                // Without the rowid the rewrite keeps last.
-                let columns =
-                    rewritten.batch.columns()[..self.physical_schema.fields().len()].to_vec();
-                rows.push(RecordBatch::try_new(self.physical_schema.clone(), columns)?);
-                positions.extend(rewritten.positions);
+            let mut holding = 0_usize;
+            // One partition after another, so one batch is decoded at a time.
+            let partitions = scan
+                .scan
+                .properties()
+                .output_partitioning()
+                .partition_count();
+            for partition in 0..partitions {
+                let mut batches = scan.scan.execute(partition, Arc::clone(&context))?;
+                while let Some(batch) = futures::StreamExt::next(&mut batches).await {
+                    let Some(rewritten) = rewrite_scanned_batch(
+                        &self.physical_schema,
+                        &out_schema,
+                        &scan,
+                        &batch?,
+                        Some(predicate),
+                        &[],
+                    )?
+                    else {
+                        continue;
+                    };
+                    // Without the rowid the rewrite keeps last.
+                    let columns = rewritten.batch.columns()[..self.physical_schema.fields().len()]
+                        .iter()
+                        .cloned()
+                        .map(compact)
+                        .collect::<DataFusionResult<Vec<_>>>()?;
+                    let batch = RecordBatch::try_new(self.physical_schema.clone(), columns)?;
+                    file_bytes = file_bytes.saturating_add(held_bytes(&batch, &mut seen));
+                    rows.push(batch);
+                    positions.extend(rewritten.positions);
+                    let joined = if rows.len() > 1 {
+                        file_bytes
+                    } else {
+                        0
+                    };
+                    holding = held
+                        .saturating_add(masks)
+                        .saturating_add(file_bytes)
+                        .saturating_add(joined)
+                        .saturating_add(positions.capacity() * POSITION);
+                    if past(holding) {
+                        return Ok(RowsWithin::TooLarge);
+                    }
+                    peak = peak.max(holding);
+                }
             }
             if positions.is_empty() {
                 continue;
             }
+            // The masked deletes the file's rows carry, checked before they are copied.
+            let deleting = scan
+                .existing_parquet_deletes
+                .len()
+                .saturating_mul(HASHED * POSITION);
+            if past(holding.saturating_add(deleting)) {
+                return Ok(RowsWithin::TooLarge);
+            }
+            peak = peak.max(holding.saturating_add(deleting));
+            let deleted: HashSet<i64> = scan.existing_parquet_deletes.keys().copied().collect();
+            let rows = match <[RecordBatch; 1]>::try_from(rows) {
+                Ok([rows]) => rows,
+                Err(rows) => {
+                    let joined = arrow::compute::concat_batches(&self.physical_schema, &rows)?;
+                    file_bytes = held_bytes(&joined, &mut HashSet::new());
+                    joined
+                },
+            };
+            held = held
+                .saturating_add(file_bytes)
+                .saturating_add(positions.capacity() * POSITION)
+                .saturating_add(deleted.capacity().saturating_mul(HASHED * POSITION));
+            if past(held) {
+                return Ok(RowsWithin::TooLarge);
+            }
+            peak = peak.max(held);
             matched.push(MatchedRows {
                 data_file_id: scan.data_file_id,
                 delete_file_id: scan.delete_file_id,
                 data_file_path: scan.source_path,
-                deleted: scan.existing_parquet_deletes.keys().copied().collect(),
-                rows: arrow::compute::concat_batches(&self.physical_schema, &rows)?,
+                deleted,
+                rows,
                 positions,
             });
         }
-        Ok(matched)
+        Ok(RowsWithin::Rows {
+            files: matched,
+            bytes: peak,
+        })
     }
 
     /// The table's data columns, without the synthetic `rowid`: what
@@ -7050,6 +7248,23 @@ pub struct MatchedRows {
     pub rows: RecordBatch,
     /// Each row's physical position in the file, in the order of `rows`.
     pub positions: Vec<i64>,
+}
+
+/// What [`DuckLakeTable::matching_rows_within`] read.
+#[cfg(feature = "write")]
+#[derive(Debug, Clone)]
+pub enum RowsWithin {
+    /// Every matching row.
+    Rows {
+        /// The files' matching rows, as [`DuckLakeTable::matching_rows`]
+        /// returns them.
+        files: Vec<MatchedRows>,
+        /// The most the read's estimate of the bytes it held reached
+        /// ([`DuckLakeTable::matching_rows_within`]).
+        bytes: usize,
+    },
+    /// The matching rows take more than the budget; the read stopped there.
+    TooLarge,
 }
 
 /// The rewrite produced for one source data file by

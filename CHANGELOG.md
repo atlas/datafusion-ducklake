@@ -9,12 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `DuckLakeTable::matching_rows_within` and `RowsWithin`: `matching_rows` holding at most a
-  budget of bytes. It reads each matching file in batches of about `MATCHED_BATCH_BYTES` (8 MiB)
-  by its widest row, counts what it holds (its rows' buffers, each allocation once, rows kept of
-  a batch compacted first; positions and masked deletes; the copy joining a file's batches) and
-  answers `RowsWithin::TooLarge` as soon as that passes the budget, without reading the batches
-  and files after it. Within the budget it answers `matching_rows`'s files and the most it held.
+- `DuckLakeTable::matching_rows_within` and `RowsWithin`: `matching_rows` that stops once an
+  estimate of the bytes it holds passes a budget. It reads one batch at a time, one partition after
+  another, each file in batches of about `MATCHED_BATCH_BYTES` (8 MiB) by its widest row, and
+  estimates what it holds (its rows' buffers, each allocation once, rows kept of a batch compacted
+  first; positions; masked deletes at twice their size; the copy joining a file's batches). Past
+  the budget it answers `RowsWithin::TooLarge` without reading further, so its memory stays within
+  a small factor of the budget; otherwise `matching_rows`'s files and the estimate's peak.
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 - `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,

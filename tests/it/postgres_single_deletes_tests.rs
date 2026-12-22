@@ -394,6 +394,46 @@ async fn a_keyed_write_reads_the_live_rows_it_names_and_commits_once() {
     assert_eq!(head(&pool).await, base + 1);
 }
 
+/// `predicate` over `table`'s data columns, planned in `ctx`.
+fn planned(
+    ctx: &SessionContext,
+    table: &DuckLakeTable,
+    predicate: Expr,
+) -> Arc<dyn datafusion::physical_expr::PhysicalExpr> {
+    let schema = DFSchema::try_from(table.data_schema().as_ref().clone()).unwrap();
+    ctx.state()
+        .create_physical_expr(predicate, &schema)
+        .unwrap()
+}
+
+/// What a bounded read answers within `max_bytes`: `None` when too large, else
+/// each file's id, positions and rows and the bytes the read held.
+async fn within(
+    ctx: &SessionContext,
+    table: &DuckLakeTable,
+    predicate: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    max_bytes: usize,
+) -> Option<(Vec<(i64, Vec<i64>, RecordBatch)>, usize)> {
+    match table
+        .matching_rows_within(&ctx.state(), predicate, max_bytes)
+        .await
+        .unwrap()
+    {
+        RowsWithin::Rows {
+            files,
+            bytes,
+        } => Some((summary(&files), bytes)),
+        RowsWithin::TooLarge => None,
+    }
+}
+
+fn summary(matched: &[datafusion_ducklake::MatchedRows]) -> Vec<(i64, Vec<i64>, RecordBatch)> {
+    matched
+        .iter()
+        .map(|file| (file.data_file_id, file.positions.clone(), file.rows.clone()))
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn a_bounded_read_stops_at_its_budget_before_the_files_after_it() {
@@ -401,55 +441,77 @@ async fn a_bounded_read_stops_at_its_budget_before_the_files_after_it() {
     let data = TempDir::new().unwrap();
     seed(&pool, &data).await;
     let ctx = session(&pool, &data).await;
-    ctx.sql("INSERT INTO lake.main.t VALUES (5, 'e'), (6, 'f')")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
+    // Small files after the first, one row each.
+    for id in 5..15 {
+        affected(&ctx, &format!("INSERT INTO lake.main.t VALUES ({id}, 'e')")).await;
+    }
 
     let provider = table(&pool).await;
     let table = provider.downcast_ref::<DuckLakeTable>().unwrap();
-    let schema = DFSchema::try_from(table.data_schema().as_ref().clone()).unwrap();
-    let predicate = ctx
-        .state()
-        .create_physical_expr(col("id").gt(lit(0_i64)), &schema)
-        .unwrap();
+    let predicate = planned(&ctx, table, col("id").gt(lit(0_i64)));
     let all = table.matching_rows(&ctx.state(), &predicate).await.unwrap();
-    let [_, last] = all.as_slice() else {
-        panic!("{all:?}");
-    };
+    assert_eq!(all.len(), 11);
 
-    // Within the budget, the bounded read answers as the unbounded one.
-    let RowsWithin::Rows(within) = table
-        .matching_rows_within(&ctx.state(), &predicate, usize::MAX)
-        .await
-        .unwrap()
-    else {
-        panic!("all rows fit in usize::MAX bytes");
-    };
-    let summary = |matched: &[datafusion_ducklake::MatchedRows]| {
-        matched
-            .iter()
-            .map(|file| (file.data_file_id, file.positions.clone(), file.rows.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(summary(&within), summary(&all));
+    // Within the budget, the bounded read answers as the unbounded one, holding
+    // what its rows' buffers take, a few KiB a file of a few rows.
+    let (files, bytes) = within(&ctx, table, &predicate, usize::MAX).await.unwrap();
+    assert_eq!(files, summary(&all));
+    assert!(bytes < all.len() * (8 << 10), "{bytes}");
+    // The budget is what it held at most: exactly that fits, a byte less does not.
+    assert_eq!(
+        within(&ctx, table, &predicate, bytes).await.unwrap().1,
+        bytes
+    );
+    assert!(within(&ctx, table, &predicate, bytes - 1).await.is_none());
 
     // With the last file gone, a read that reaches it fails, and a read whose
     // budget the first file passes stops before it.
-    let name = std::path::Path::new(&last.data_file_path)
+    let name = std::path::Path::new(&all[10].data_file_path)
         .file_name()
         .unwrap();
     std::fs::remove_file(file_named(data.path(), name).unwrap()).unwrap();
     assert!(table.matching_rows(&ctx.state(), &predicate).await.is_err());
-    assert!(matches!(
-        table
-            .matching_rows_within(&ctx.state(), &predicate, 1)
-            .await
-            .unwrap(),
-        RowsWithin::TooLarge
-    ));
+    assert!(within(&ctx, table, &predicate, 1).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_bounded_read_counts_a_dictionary_its_batches_share_once() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    // 64 rows of one 64 KiB value, which the file stores once, in its dictionary.
+    let value = "x".repeat(64 << 10);
+    let batch = RecordBatch::try_new(
+        Arc::new(schema()),
+        vec![
+            Arc::new(Int64Array::from_iter_values(1..=64)),
+            Arc::new(StringArray::from(vec![value.as_str(); 64])),
+        ],
+    )
+    .unwrap();
+    DuckLakeTableWriter::new(writer(&pool, &data).await, Arc::new(LocalFileSystem::new()))
+        .unwrap()
+        .write_table("main", "t", &[batch])
+        .await
+        .unwrap();
+    // Read in batches of 4 rows, each sharing the dictionary.
+    let catalog =
+        DuckLakeCatalog::with_writer(Arc::new(provider(&pool)), writer(&pool, &data).await)
+            .unwrap();
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(4));
+    ctx.register_catalog("lake", Arc::new(catalog));
+
+    let provider = table(&pool).await;
+    let table = provider.downcast_ref::<DuckLakeTable>().unwrap();
+    let predicate = planned(&ctx, table, col("id").gt(lit(0_i64)));
+    let (files, bytes) = within(&ctx, table, &predicate, usize::MAX).await.unwrap();
+    assert_eq!(
+        files,
+        summary(&table.matching_rows(&ctx.state(), &predicate).await.unwrap())
+    );
+    // Sixteen batches, charged a dictionary each, would hold at least 1 MiB.
+    assert!(bytes < 4 * (64 << 10), "{bytes}");
+    assert!(within(&ctx, table, &predicate, bytes).await.is_some());
 }
 
 /// The file called `name` under `dir`, however deep.

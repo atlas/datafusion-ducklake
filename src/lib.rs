@@ -207,6 +207,8 @@ pub use sort::{NullOrder, SortDirection, SortField, SortSpec};
 pub use table::DuckLakeTable;
 #[cfg(feature = "write")]
 pub use table::MatchedRows;
+#[cfg(feature = "write")]
+pub use table::RowsWithin;
 pub use table_change_keys::ChangedKey;
 pub use table_functions::register_ducklake_functions;
 #[cfg(feature = "write")]

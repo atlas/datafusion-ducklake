@@ -22,7 +22,7 @@ use datafusion_ducklake::metadata_writer::{
 };
 use datafusion_ducklake::{
     DuckLakeCatalog, DuckLakeError, DuckLakeTable, DuckLakeTableWriter, LakePool,
-    PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, TableWriteOptions,
+    PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, RowsWithin, TableWriteOptions,
     register_ducklake_functions,
 };
 
@@ -392,6 +392,76 @@ async fn a_keyed_write_reads_the_live_rows_it_names_and_commits_once() {
         "{refused:?}"
     );
     assert_eq!(head(&pool).await, base + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_bounded_read_stops_at_its_budget_before_the_files_after_it() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    seed(&pool, &data).await;
+    let ctx = session(&pool, &data).await;
+    ctx.sql("INSERT INTO lake.main.t VALUES (5, 'e'), (6, 'f')")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let provider = table(&pool).await;
+    let table = provider.downcast_ref::<DuckLakeTable>().unwrap();
+    let schema = DFSchema::try_from(table.data_schema().as_ref().clone()).unwrap();
+    let predicate = ctx
+        .state()
+        .create_physical_expr(col("id").gt(lit(0_i64)), &schema)
+        .unwrap();
+    let all = table.matching_rows(&ctx.state(), &predicate).await.unwrap();
+    let [_, last] = all.as_slice() else {
+        panic!("{all:?}");
+    };
+
+    // Within the budget, the bounded read answers as the unbounded one.
+    let RowsWithin::Rows(within) = table
+        .matching_rows_within(&ctx.state(), &predicate, usize::MAX)
+        .await
+        .unwrap()
+    else {
+        panic!("all rows fit in usize::MAX bytes");
+    };
+    let summary = |matched: &[datafusion_ducklake::MatchedRows]| {
+        matched
+            .iter()
+            .map(|file| (file.data_file_id, file.positions.clone(), file.rows.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(summary(&within), summary(&all));
+
+    // With the last file gone, a read that reaches it fails, and a read whose
+    // budget the first file passes stops before it.
+    let name = std::path::Path::new(&last.data_file_path)
+        .file_name()
+        .unwrap();
+    std::fs::remove_file(file_named(data.path(), name).unwrap()).unwrap();
+    assert!(table.matching_rows(&ctx.state(), &predicate).await.is_err());
+    assert!(matches!(
+        table
+            .matching_rows_within(&ctx.state(), &predicate, 1)
+            .await
+            .unwrap(),
+        RowsWithin::TooLarge
+    ));
+}
+
+/// The file called `name` under `dir`, however deep.
+fn file_named(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).unwrap().find_map(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            file_named(&path, name)
+        } else {
+            (path.file_name() == Some(name)).then_some(path)
+        }
+    })
 }
 
 /// Every file under `dir`, however deep.

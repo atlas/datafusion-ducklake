@@ -3722,6 +3722,38 @@ impl DuckLakeTable {
         state: &dyn Session,
         predicate: &Arc<dyn PhysicalExpr>,
     ) -> DataFusionResult<Vec<MatchedRows>> {
+        match self.matching_rows_up_to(state, predicate, None).await? {
+            RowsWithin::Rows(matched) => Ok(matched),
+            RowsWithin::TooLarge => unreachable!("an unbounded read is never too large"),
+        }
+    }
+
+    /// [`Self::matching_rows`] holding at most `max_bytes` of decoded rows.
+    ///
+    /// The files are read one batch at a time, and the read stops with
+    /// [`RowsWithin::TooLarge`] as soon as the matching rows decoded so far
+    /// take more than `max_bytes` of Arrow memory
+    /// ([`RecordBatch::get_array_memory_size`]), without reading the files
+    /// after it. Within the budget the answer is that of
+    /// [`Self::matching_rows`].
+    #[cfg(feature = "write")]
+    pub async fn matching_rows_within(
+        &self,
+        state: &dyn Session,
+        predicate: &Arc<dyn PhysicalExpr>,
+        max_bytes: usize,
+    ) -> DataFusionResult<RowsWithin> {
+        self.matching_rows_up_to(state, predicate, Some(max_bytes))
+            .await
+    }
+
+    #[cfg(feature = "write")]
+    async fn matching_rows_up_to(
+        &self,
+        state: &dyn Session,
+        predicate: &Arc<dyn PhysicalExpr>,
+        max_bytes: Option<usize>,
+    ) -> DataFusionResult<RowsWithin> {
         let inlined =
             self.provider
                 .get_inlined_data(self.table_id, self.snapshot_id, &self.columns)?;
@@ -3735,6 +3767,7 @@ impl DuckLakeTable {
         let inlined_deletes = self.inlined_deletes_by_file()?;
         let out_schema = rewrite_output_schema(&self.physical_schema);
         let mut matched = Vec::new();
+        let mut held = 0_usize;
         for file in self
             .files_matching(predicate)
             .map_err(|error| DataFusionError::External(Box::new(error)))?
@@ -3747,17 +3780,18 @@ impl DuckLakeTable {
                     Some(predicate),
                 )
                 .await?;
-            let batches =
-                datafusion::physical_plan::collect(Arc::clone(&scan.scan), state.task_ctx())
-                    .await?;
+            let mut batches = datafusion::physical_plan::execute_stream(
+                Arc::clone(&scan.scan),
+                state.task_ctx(),
+            )?;
             let mut rows = Vec::new();
             let mut positions = Vec::new();
-            for batch in &batches {
+            while let Some(batch) = futures::StreamExt::next(&mut batches).await {
                 let Some(rewritten) = rewrite_scanned_batch(
                     &self.physical_schema,
                     &out_schema,
                     &scan,
-                    batch,
+                    &batch?,
                     Some(predicate),
                     &[],
                 )?
@@ -3767,7 +3801,12 @@ impl DuckLakeTable {
                 // Without the rowid the rewrite keeps last.
                 let columns =
                     rewritten.batch.columns()[..self.physical_schema.fields().len()].to_vec();
-                rows.push(RecordBatch::try_new(self.physical_schema.clone(), columns)?);
+                let batch = RecordBatch::try_new(self.physical_schema.clone(), columns)?;
+                held = held.saturating_add(batch.get_array_memory_size());
+                if max_bytes.is_some_and(|max_bytes| held > max_bytes) {
+                    return Ok(RowsWithin::TooLarge);
+                }
+                rows.push(batch);
                 positions.extend(rewritten.positions);
             }
             if positions.is_empty() {
@@ -3782,7 +3821,7 @@ impl DuckLakeTable {
                 positions,
             });
         }
-        Ok(matched)
+        Ok(RowsWithin::Rows(matched))
     }
 
     /// The table's data columns, without the synthetic `rowid`: what
@@ -7050,6 +7089,16 @@ pub struct MatchedRows {
     pub rows: RecordBatch,
     /// Each row's physical position in the file, in the order of `rows`.
     pub positions: Vec<i64>,
+}
+
+/// What [`DuckLakeTable::matching_rows_within`] read.
+#[cfg(feature = "write")]
+#[derive(Debug, Clone)]
+pub enum RowsWithin {
+    /// Every matching row, as [`DuckLakeTable::matching_rows`] returns them.
+    Rows(Vec<MatchedRows>),
+    /// The matching rows take more than the budget; the read stopped there.
+    TooLarge,
 }
 
 /// The rewrite produced for one source data file by

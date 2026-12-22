@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `DuckLakeTable::matching_rows_within` and `RowsWithin`: `matching_rows` holding at most a
+  budget of decoded rows. It reads the matching files a batch at a time and answers
+  `RowsWithin::TooLarge` as soon as the rows decoded so far take more Arrow memory than the
+  budget, without reading the files after it; within the budget it answers as `matching_rows`.
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 - `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,

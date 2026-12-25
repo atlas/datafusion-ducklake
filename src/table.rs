@@ -3983,6 +3983,17 @@ impl DuckLakeTable {
         })
     }
 
+    /// Whether the table holds inlined rows at its snapshot: rows kept in the
+    /// catalog rather than in any data file, which [`Self::live_rows_of`] and
+    /// [`Self::matching_rows`] refuse.
+    #[cfg(feature = "write")]
+    pub fn holds_inlined_rows(&self) -> DataFusionResult<bool> {
+        let inlined =
+            self.provider
+                .get_inlined_data(self.table_id, self.snapshot_id, &self.columns)?;
+        Ok(inlined.iter().any(|batch| batch.num_rows() > 0))
+    }
+
     /// The live rows of data file `data_file_id`, in the order of their
     /// positions, as [`Self::matching_rows`] returns a file's, read until they
     /// reach `max_rows` rows or an estimate of `max_bytes` of decoded rows, as
@@ -4002,10 +4013,7 @@ impl DuckLakeTable {
         max_rows: usize,
         max_bytes: usize,
     ) -> DataFusionResult<Option<LiveRows>> {
-        let inlined =
-            self.provider
-                .get_inlined_data(self.table_id, self.snapshot_id, &self.columns)?;
-        if inlined.iter().any(|batch| batch.num_rows() > 0) {
+        if self.holds_inlined_rows()? {
             return Err(crate::DuckLakeError::Unsupported(format!(
                 "reading rows by position from a table with inlined rows is not supported; \
                  {INLINED_DATA_REMEDIATION}"

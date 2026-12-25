@@ -2618,7 +2618,10 @@ async fn finalize_table_snapshot(
 /// the table was dropped, the commit is refused as a
 /// [`Conflict`](crate::DuckLakeError::Conflict). A column of the live
 /// partition key or sort key is not ended, and a column whose type the
-/// catalog's format does not hold is not added, as official refuses them.
+/// catalog's format does not hold is not added, as official refuses them; nor
+/// is a struct's member a sort key may read
+/// ([`refuse_ending_sorted_members`](crate::sort::refuse_ending_sorted_members)),
+/// which official ends.
 async fn validate_altered_table(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     write: &StagedTableWrite,
@@ -2710,6 +2713,13 @@ async fn validate_altered_table(
             .map(|path| path[0].as_str())
             .collect();
         crate::sort::refuse_dropping_sort_columns(&keys, &names)?;
+        let members: Vec<&[String]> = changes
+            .ended
+            .iter()
+            .filter(|path| path.len() > 1)
+            .map(Vec::as_slice)
+            .collect();
+        crate::sort::refuse_ending_sorted_members(&keys, &members)?;
     }
 
     // The columns the stage keeps: every staged column but the added ones and

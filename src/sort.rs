@@ -282,6 +282,57 @@ pub(crate) fn refuse_dropping_sort_columns(
     Ok(())
 }
 
+/// Refuse to end the struct members `members` (each by its path, its
+/// top-level column first) of a table whose live sort keys are `keys`
+/// (`(expression, dialect)`), where a `duckdb` key may read one: it references
+/// the member's top-level column (`struct_extract(s, 'b')`, `s`) or a
+/// qualified name ending in the member's name (`s.b`), compared ignoring ASCII
+/// case, or it does not parse. Official's `DROP COLUMN s.b` checks no sort key,
+/// and its sorted inserts and compactions then fail to bind the member, so a
+/// member a key may read is not ended.
+#[cfg(feature = "write")]
+pub(crate) fn refuse_ending_sorted_members(
+    keys: &[(String, String)],
+    members: &[&[String]],
+) -> crate::Result<()> {
+    let Some(first) = members.first() else {
+        return Ok(());
+    };
+    for (expression, dialect) in keys {
+        if dialect != DUCKDB_DIALECT {
+            continue;
+        }
+        let Some(columns) = referenced_columns(expression) else {
+            return Err(crate::DuckLakeError::InvalidConfig(format!(
+                "Cannot drop column \"{}\" - the table is sorted by the expression \
+                 \"{expression}\", which could not be parsed to check the columns it uses. \
+                 Reset or change the sort order on this table in order to drop this column",
+                first.join(".")
+            )));
+        };
+        for (column, qualified) in columns {
+            let read = members.iter().find(|path| {
+                let (Some(root), Some(member)) = (path.first(), path.last()) else {
+                    return false;
+                };
+                match qualified {
+                    false => root.eq_ignore_ascii_case(&column),
+                    true => member.eq_ignore_ascii_case(&column),
+                }
+            });
+            if let Some(path) = read {
+                return Err(crate::DuckLakeError::InvalidConfig(format!(
+                    "Cannot drop column \"{}\" - the table is sorted by an expression that \
+                     may read it. Reset or change the sort order on this table in order to \
+                     drop this column",
+                    path.join(".")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The SQL reading a table's live sort keys as `(expression, dialect)`, for
 /// [`refuse_dropping_sort_columns`], its table id bound as `?`.
 #[cfg(feature = "write")]
@@ -913,6 +964,27 @@ mod tests {
         assert!(refuse_dropping_sort_columns(&keys("upper(V)", "duckdb"), &["w"]).is_ok());
         assert!(refuse_dropping_sort_columns(&keys("v", "spark"), &["v"]).is_ok());
         assert!(refuse_dropping_sort_columns(&[], &["v"]).is_ok());
+
+        let member = |path: &[&str]| {
+            path.iter()
+                .map(|name| (*name).to_string())
+                .collect::<Vec<_>>()
+        };
+        let b = member(&["s", "b"]);
+        for expression in ["struct_extract(s, 'b')", "S", "s.B", "upper(s.b)", "v +* ("] {
+            assert!(
+                refuse_ending_sorted_members(&keys(expression, "duckdb"), &[&b]).is_err(),
+                "{expression}"
+            );
+        }
+        for expression in ["b", "t", "upper(v)"] {
+            assert!(
+                refuse_ending_sorted_members(&keys(expression, "duckdb"), &[&b]).is_ok(),
+                "{expression}"
+            );
+        }
+        assert!(refuse_ending_sorted_members(&keys("s", "spark"), &[&b]).is_ok());
+        assert!(refuse_ending_sorted_members(&keys("v +* (", "duckdb"), &[]).is_ok());
     }
 
     #[cfg(feature = "write")]

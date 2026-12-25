@@ -1721,3 +1721,70 @@ async fn a_member_change_the_table_cannot_hold_is_refused() {
         );
     }
 }
+
+/// A struct's member a sort key may read is not ended, though official's
+/// `DROP COLUMN s.a` ends it and its sorted writes then fail to bind it: a key
+/// reading its struct (`struct_extract(s, 'a')`) refuses the end, and so does
+/// a key this crate cannot parse. A key of other columns does not.
+#[cfg(feature = "metadata-duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_member_a_sort_key_may_read_is_not_ended() {
+    let (pool, container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let members = change_members(&pool, &writer).await;
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int64, true),
+                    Field::new("c", DataType::Int64, true),
+                ]
+                .into(),
+            ),
+            true,
+        ),
+    ]);
+    let end = |path: &'static [&'static str]| {
+        let (writer, pool, schema) = (&writer, &pool, &schema);
+        async move {
+            let mut ending = transaction(writer, head(pool).await, "end-member");
+            ending
+                .stage_columns("main", "t", schema, &[ColumnChange::End(path)])
+                .unwrap();
+            ending.commit().await
+        }
+    };
+    let duckdb = duckdb_attached(&container, "").await;
+
+    duckdb
+        .execute_batch("ALTER TABLE ours.main.t SET SORTED BY (struct_extract(s, 'a'))")
+        .unwrap();
+    let before = columns(&pool).await;
+    let refused = end(&["s", "a"]).await;
+    assert!(
+        matches!(&refused, Err(DuckLakeError::InvalidConfig(why)) if why.contains("sorted by")),
+        "{refused:?}"
+    );
+    assert_eq!(columns(&pool).await, before);
+
+    sqlx::query("UPDATE lake.ducklake_sort_expression SET expression = 'v +* ('")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = end(&["s", "c"]).await;
+    assert!(
+        matches!(&refused, Err(DuckLakeError::InvalidConfig(why)) if why.contains("could not be parsed")),
+        "{refused:?}"
+    );
+    assert_eq!(columns(&pool).await, before);
+
+    duckdb
+        .execute_batch("ALTER TABLE ours.main.t SET SORTED BY (id)")
+        .unwrap();
+    end(&["s", "c"]).await.unwrap();
+    assert!(head(&pool).await > members.ended);
+}

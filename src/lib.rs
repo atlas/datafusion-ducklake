@@ -272,8 +272,8 @@ pub use restore::{RestoreOptions, RestoreResult};
 pub use sql::execute_ducklake_sql;
 #[cfg(feature = "write")]
 pub use table_writer::{
-    ColumnWriteOptions, DuckLakeTableWriter, DuckLakeWriteOptions, DuckLakeWriteTransaction,
-    InlinedFlushPolicy, TableWriteOptions, TableWriteSession, WriteLane,
+    ColumnChange, ColumnWriteOptions, DuckLakeTableWriter, DuckLakeWriteOptions,
+    DuckLakeWriteTransaction, InlinedFlushPolicy, TableWriteOptions, TableWriteSession, WriteLane,
 };
 #[cfg(feature = "write")]
 pub use update_exec::DuckLakeUpdateExec;

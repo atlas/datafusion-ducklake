@@ -19,8 +19,9 @@ use testcontainers_modules::postgres::Postgres;
 
 use datafusion_ducklake::metadata_writer::{DeleteFileEntry, MetadataWriter, WriteMode};
 use datafusion_ducklake::{
-    DuckLakeCatalog, DuckLakeError, DuckLakeTableWriter, LakePool, PostgresMetadataProvider,
-    PostgresSingleCatalogMetadataWriter, SnapshotCommitMetadata, TableWriteOptions,
+    ColumnChange, DuckLakeCatalog, DuckLakeError, DuckLakeTableWriter, LakePool,
+    PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, SnapshotCommitMetadata,
+    TableWriteOptions,
 };
 
 const LAKE: &str = "lake";
@@ -281,8 +282,11 @@ async fn alter_the_table(pool: &PgPool, writer: &DuckLakeTableWriter) -> Altered
             "main",
             "t",
             &schema,
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new("score", DataType::Int64, true),
+                initial_default: None,
+            }],
         )
         .unwrap();
     adding.commit().await.unwrap();
@@ -295,8 +299,14 @@ async fn alter_the_table(pool: &PgPool, writer: &DuckLakeTableWriter) -> Altered
             "main",
             "t",
             &schema,
-            &[(Field::new("label", DataType::Utf8, true), None)],
-            &["name"],
+            &[
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("label", DataType::Utf8, true),
+                    initial_default: None,
+                },
+                ColumnChange::End(&["name"]),
+            ],
         )
         .unwrap();
     let delete = writer
@@ -342,8 +352,11 @@ async fn alter_the_table(pool: &PgPool, writer: &DuckLakeTableWriter) -> Altered
             "main",
             "t",
             &schema,
-            &[(Field::new("name", DataType::Utf8, true), None)],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new("name", DataType::Utf8, true),
+                initial_default: None,
+            }],
         )
         .unwrap();
     readding.commit().await.unwrap();
@@ -512,8 +525,14 @@ async fn inlined_rows_commit_with_a_column_change() {
             "main",
             "t",
             &schema,
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &["name"],
+            &[
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("score", DataType::Int64, true),
+                    initial_default: None,
+                },
+                ColumnChange::End(&["name"]),
+            ],
         )
         .unwrap();
     altering
@@ -566,8 +585,14 @@ async fn a_column_change_against_a_stale_snapshot_is_refused() {
             "main",
             "t",
             &schema,
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &["name"],
+            &[
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("score", DataType::Int64, true),
+                    initial_default: None,
+                },
+                ColumnChange::End(&["name"]),
+            ],
         )
         .unwrap();
     let refused = stale.commit().await;
@@ -583,8 +608,11 @@ async fn a_column_change_against_a_stale_snapshot_is_refused() {
             "main",
             "t",
             &schema,
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new("score", DataType::Int64, true),
+                initial_default: None,
+            }],
         )
         .unwrap();
     let refused = unconditioned.commit().await;
@@ -620,8 +648,11 @@ async fn stages_after_a_column_change_take_the_changed_columns() {
             "main",
             "t",
             &schema,
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new("score", DataType::Int64, true),
+                initial_default: None,
+            }],
         )
         .unwrap();
     let refused = altering
@@ -635,8 +666,11 @@ async fn stages_after_a_column_change_take_the_changed_columns() {
         "main",
         "t",
         &schema,
-        &[(Field::new("other", DataType::Int64, true), None)],
-        &[],
+        &[ColumnChange::Add {
+            within: &[],
+            field: &Field::new("other", DataType::Int64, true),
+            initial_default: None,
+        }],
     );
     assert!(
         matches!(again, Err(DuckLakeError::InvalidConfig(_))),
@@ -675,7 +709,7 @@ async fn a_column_change_official_refuses_is_refused() {
 
     let mut ending = transaction(&writer, head(&pool).await, "end-name");
     ending
-        .stage_columns("main", "t", &schema, &[], &["name"])
+        .stage_columns("main", "t", &schema, &[ColumnChange::End(&["name"])])
         .unwrap();
     let refused = ending.commit().await;
     assert!(
@@ -694,15 +728,15 @@ async fn a_column_change_official_refuses_is_refused() {
             "main",
             "t",
             &schema,
-            &[(
-                Field::new(
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new(
                     "at",
                     DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, Some("UTC".into())),
                     true,
                 ),
-                None,
-            )],
-            &[],
+                initial_default: None,
+            }],
         )
         .unwrap();
     let refused = adding.commit().await;
@@ -746,8 +780,11 @@ async fn a_renamed_table_takes_column_changes() {
             "main",
             "t",
             &schema,
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new("score", DataType::Int64, true),
+                initial_default: None,
+            }],
         )
         .unwrap();
     adding.commit().await.unwrap();
@@ -804,8 +841,11 @@ async fn a_column_change_compares_top_level_nullability_only() {
             "main",
             "t",
             &list(true),
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new("score", DataType::Int64, true),
+                initial_default: None,
+            }],
         )
         .unwrap();
     adding.commit().await.unwrap();
@@ -852,8 +892,11 @@ async fn a_column_change_reading_the_columns_out_of_order_is_refused() {
             "main",
             "t",
             &reordered,
-            &[(Field::new("score", DataType::Int64, true), None)],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &Field::new("score", DataType::Int64, true),
+                initial_default: None,
+            }],
         )
         .unwrap();
     let refused = adding.commit().await;
@@ -905,13 +948,19 @@ async fn replace_columns(pool: &PgPool, writer: &DuckLakeTableWriter) -> (i64, i
             "t",
             &schema,
             &[
-                (Field::new("name", DataType::Int64, true), None),
-                (
-                    Field::new("s", struct_of(vec![member("a"), member("b")]), true),
-                    None,
-                ),
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("name", DataType::Int64, true),
+                    initial_default: None,
+                },
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("s", struct_of(vec![member("a"), member("b")]), true),
+                    initial_default: None,
+                },
+                ColumnChange::End(&["name"]),
+                ColumnChange::End(&["s"]),
             ],
-            &["name", "s"],
         )
         .unwrap();
     let delete = writer
@@ -1087,8 +1136,14 @@ async fn a_required_column_added_again_nullable_takes_a_null_in_the_same_change(
             "main",
             "t",
             &schema,
-            &[(Field::new("name", DataType::Utf8, true), None)],
-            &["name"],
+            &[
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("name", DataType::Utf8, true),
+                    initial_default: None,
+                },
+                ColumnChange::End(&["name"]),
+            ],
         )
         .unwrap();
     let delete = writer
@@ -1189,8 +1244,11 @@ async fn an_added_column_reads_its_initial_default_in_the_rows_before_it() {
             "main",
             "t",
             &schema,
-            &[(field, Some(default.to_string()))],
-            &[],
+            &[ColumnChange::Add {
+                within: &[],
+                field: &field,
+                initial_default: Some(default),
+            }],
         );
         matches!(staged, Err(DuckLakeError::InvalidConfig(_)))
     };
@@ -1217,25 +1275,32 @@ async fn an_added_column_reads_its_initial_default_in_the_rows_before_it() {
             "t",
             &schema,
             &[
-                (
-                    Field::new("label", DataType::Utf8, true),
-                    Some("it's".to_string()),
-                ),
-                (
-                    Field::new("score", DataType::Int64, true),
-                    Some("7".to_string()),
-                ),
-                (
-                    Field::new("ok", DataType::Boolean, true),
-                    Some("TRUE".to_string()),
-                ),
-                (
-                    Field::new("ratio", DataType::Float64, true),
-                    Some("0.10".to_string()),
-                ),
-                (Field::new("none", DataType::Utf8, true), None),
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("label", DataType::Utf8, true),
+                    initial_default: Some("it's"),
+                },
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("score", DataType::Int64, true),
+                    initial_default: Some("7"),
+                },
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("ok", DataType::Boolean, true),
+                    initial_default: Some("TRUE"),
+                },
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("ratio", DataType::Float64, true),
+                    initial_default: Some("0.10"),
+                },
+                ColumnChange::Add {
+                    within: &[],
+                    field: &Field::new("none", DataType::Utf8, true),
+                    initial_default: None,
+                },
             ],
-            &[],
         )
         .unwrap();
     // A row staged after the change, in the same transaction, gives its own
@@ -1328,4 +1393,331 @@ async fn an_added_column_reads_its_initial_default_in_the_rows_before_it() {
         ))
         .unwrap();
     assert_eq!(duckdb_read_at(&duckdb, written), expected);
+}
+
+/// The snapshots of [`change_members`].
+struct Members {
+    created: i64,
+    added: i64,
+    ended: i64,
+}
+
+/// Creates `main.t` with a struct `s` of members `a` and `b`, two rows, then
+/// adds the member `s.c` alone, writes a third row with it, and ends `s.b`
+/// alone, as DuckDB's `ALTER TABLE t ADD COLUMN s.c` and `DROP COLUMN s.b` do.
+async fn change_members(pool: &PgPool, writer: &DuckLakeTableWriter) -> Members {
+    let struct_of = |members: Vec<Field>| DataType::Struct(members.into());
+    let a = Field::new("a", DataType::Int64, true);
+    let b = Field::new("b", DataType::Utf8, true);
+    let c = Field::new("c", DataType::Int64, true);
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", struct_of(vec![a.clone(), b.clone()]), true),
+    ]));
+    let s = arrow::array::StructArray::from(vec![
+        (
+            Arc::new(a.clone()),
+            Arc::new(Int64Array::from(vec![1, 2])) as Arc<dyn Array>,
+        ),
+        (
+            Arc::new(b.clone()),
+            Arc::new(StringArray::from(vec!["x", "y"])) as Arc<dyn Array>,
+        ),
+    ]);
+    writer
+        .append_table(
+            "main",
+            "t",
+            &[batch(
+                &schema,
+                vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(s)],
+            )],
+        )
+        .await
+        .unwrap();
+    let created = head(pool).await;
+
+    let mut adding = transaction(writer, created, "add-member");
+    let schema = adding
+        .stage_columns(
+            "main",
+            "t",
+            &schema,
+            &[ColumnChange::Add {
+                within: &["s"],
+                field: &c,
+                initial_default: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        schema.field(1).data_type(),
+        &struct_of(vec![a.clone(), b.clone(), c.clone()])
+    );
+    let s = arrow::array::StructArray::from(vec![
+        (
+            Arc::new(a.clone()),
+            Arc::new(Int64Array::from(vec![3])) as Arc<dyn Array>,
+        ),
+        (
+            Arc::new(b.clone()),
+            Arc::new(StringArray::from(vec!["z"])) as Arc<dyn Array>,
+        ),
+        (
+            Arc::new(c.clone()),
+            Arc::new(Int64Array::from(vec![30])) as Arc<dyn Array>,
+        ),
+    ]);
+    adding
+        .stage_write(
+            "main",
+            "t",
+            &schema,
+            WriteMode::Append,
+            &[batch(
+                &schema,
+                vec![Arc::new(Int64Array::from(vec![3])), Arc::new(s)],
+            )],
+        )
+        .await
+        .unwrap();
+    adding.commit().await.unwrap();
+    let added = head(pool).await;
+
+    let mut ending = transaction(writer, added, "end-member");
+    let schema = ending
+        .stage_columns("main", "t", &schema, &[ColumnChange::End(&["s", "b"])])
+        .unwrap();
+    assert_eq!(schema.field(1).data_type(), &struct_of(vec![a, c]));
+    ending.commit().await.unwrap();
+    let ended = head(pool).await;
+    Members {
+        created,
+        added,
+        ended,
+    }
+}
+
+/// A struct's member added and ended in place: the struct keeps its column id,
+/// the member takes a new one under it, files written before read an added
+/// member as NULL and an ended one only before its end, and no row is
+/// written again. This crate's reader and DuckDB read each snapshot alike.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_structs_members_are_added_and_ended_in_place() {
+    let (pool, container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let files = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM lake.ducklake_data_file")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let members = change_members(&pool, &writer).await;
+    let at = |snapshot: i64| {
+        if snapshot == members.created {
+            vec!["id=1 s={a: 1, b: x}", "id=2 s={a: 2, b: y}"]
+        } else if snapshot == members.added {
+            vec![
+                "id=1 s={a: 1, b: x, c: }",
+                "id=2 s={a: 2, b: y, c: }",
+                "id=3 s={a: 3, b: z, c: 30}",
+            ]
+        } else {
+            vec!["id=1 s={a: 1, c: }", "id=2 s={a: 2, c: }", "id=3 s={a: 3, c: 30}"]
+        }
+    };
+    for snapshot in [members.created, members.added, members.ended] {
+        assert_eq!(
+            read_at(&pool, snapshot).await,
+            at(snapshot),
+            "at snapshot {snapshot}"
+        );
+    }
+    // No row is written again: the first file holds the rows before, the
+    // second the third row.
+    assert_eq!(files().await, 2);
+
+    let columns = columns(&pool).await;
+    let column = |name: &str| {
+        columns
+            .iter()
+            .find(|column| column.0 == name)
+            .unwrap()
+            .clone()
+    };
+    let parents: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT c.column_name, p.column_name FROM lake.ducklake_column c
+         LEFT JOIN lake.ducklake_column p
+           ON p.table_id = c.table_id AND p.column_id = c.parent_column
+         ORDER BY c.column_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        parents,
+        [
+            ("id".to_string(), None),
+            ("s".to_string(), None),
+            ("a".to_string(), Some("s".to_string())),
+            ("b".to_string(), Some("s".to_string())),
+            ("c".to_string(), Some("s".to_string())),
+        ]
+    );
+    assert_eq!(column("s").2, members.created);
+    assert_eq!(column("s").3, None);
+    assert_eq!(column("c").2, members.added);
+    assert_eq!(column("b").3, Some(members.ended));
+    let versions: Vec<i64> = sqlx::query_scalar(
+        "SELECT begin_snapshot FROM lake.ducklake_schema_versions ORDER BY begin_snapshot",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(versions, [members.created, members.added, members.ended]);
+
+    #[cfg(feature = "metadata-duckdb")]
+    {
+        let duckdb = duckdb_attached(&container, "").await;
+        let read = |snapshot: i64| -> Vec<String> {
+            let mut statement = duckdb
+                .prepare(&format!(
+                    "SELECT s::VARCHAR FROM ours.main.t AT (VERSION => {snapshot}) ORDER BY id"
+                ))
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            read(members.created),
+            ["{'a': 1, 'b': x}", "{'a': 2, 'b': y}"]
+        );
+        assert_eq!(
+            read(members.added),
+            [
+                "{'a': 1, 'b': x, 'c': NULL}",
+                "{'a': 2, 'b': y, 'c': NULL}",
+                "{'a': 3, 'b': z, 'c': 30}"
+            ]
+        );
+        assert_eq!(
+            read(members.ended),
+            ["{'a': 1, 'c': NULL}", "{'a': 2, 'c': NULL}", "{'a': 3, 'c': 30}"]
+        );
+        // DuckDB's own member change of a table like it records the
+        // catalog's columns as ours does, but for a member's nullability,
+        // which no reader takes (DuckDB records a member `ADD COLUMN s.c`
+        // adds as not null, and one `CREATE TABLE` makes as nullable).
+        duckdb
+            .execute_batch(
+                "CREATE TABLE ours.main.u (id BIGINT NOT NULL, s STRUCT(a BIGINT, b VARCHAR));
+                 ALTER TABLE ours.main.u ADD COLUMN s.c BIGINT;
+                 ALTER TABLE ours.main.u DROP COLUMN s.b;",
+            )
+            .unwrap();
+        let recorded = |table: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<
+                    _,
+                    (
+                        String,
+                        String,
+                        Option<String>,
+                        Option<bool>,
+                        Option<String>,
+                        bool,
+                        bool,
+                    ),
+                >(
+                    "SELECT c.column_name, c.column_type, p.column_name,
+                            CASE WHEN c.parent_column IS NULL THEN c.nulls_allowed END,
+                            c.initial_default, c.end_snapshot IS NULL,
+                            c.column_order = c.column_id
+                     FROM lake.ducklake_column c
+                     JOIN lake.ducklake_table t ON t.table_id = c.table_id
+                     LEFT JOIN lake.ducklake_column p
+                       ON p.table_id = c.table_id AND p.column_id = c.parent_column
+                          AND p.end_snapshot IS NULL
+                     WHERE t.table_name = $1
+                     ORDER BY c.column_id",
+                )
+                .bind(table)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(recorded("t").await, recorded("u").await);
+    }
+    #[cfg(not(feature = "metadata-duckdb"))]
+    drop(container);
+}
+
+/// A member change the table cannot hold is refused as it is staged: a
+/// struct's last member ended, a member added to a column that is no struct or
+/// with an initial default, or under a name its struct has.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_member_change_the_table_cannot_hold_is_refused() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    let writer = table_writer(&pool, &data, 0).await;
+    let members = change_members(&pool, &writer).await;
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int64, true),
+                    Field::new("c", DataType::Int64, true),
+                ]
+                .into(),
+            ),
+            true,
+        ),
+    ]);
+    let x = Field::new("x", DataType::Int64, true);
+    let a = Field::new("A", DataType::Int64, true);
+    for changes in [
+        vec![ColumnChange::End(&["s", "a"]), ColumnChange::End(&["s", "c"])],
+        vec![ColumnChange::End(&["s", "b"])],
+        vec![ColumnChange::Add {
+            within: &["id"],
+            field: &x,
+            initial_default: None,
+        }],
+        vec![ColumnChange::Add {
+            within: &["s"],
+            field: &x,
+            initial_default: Some("1"),
+        }],
+        vec![ColumnChange::Add {
+            within: &["s"],
+            field: &a,
+            initial_default: None,
+        }],
+        vec![
+            ColumnChange::End(&["s", "c"]),
+            ColumnChange::Add {
+                within: &["s"],
+                field: &Field::new("c", DataType::Utf8, true),
+                initial_default: None,
+            },
+        ],
+        vec![ColumnChange::End(&["s"]), ColumnChange::End(&["s", "a"])],
+    ] {
+        let mut changing = transaction(&writer, members.ended, "refused");
+        let refused = changing.stage_columns("main", "t", &schema, &changes);
+        assert!(
+            matches!(refused, Err(DuckLakeError::InvalidConfig(_))),
+            "{changes:?}: {refused:?}"
+        );
+    }
 }

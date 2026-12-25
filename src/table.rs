@@ -3983,6 +3983,110 @@ impl DuckLakeTable {
         })
     }
 
+    /// The live rows of data file `data_file_id`, in the order of their
+    /// positions, as [`Self::matching_rows`] returns a file's, read until they
+    /// reach `max_rows` rows or an estimate of `max_bytes` of decoded rows, as
+    /// [`Self::matching_rows_within`] counts them: the batch that reaches either
+    /// is the last read. A rewrite that removes the rows it read and writes them
+    /// again reads the file's next rows by calling this again once it has
+    /// committed. `None` where the table holds no such live file at its
+    /// snapshot; a file whose live rows are all removed answers no rows.
+    ///
+    /// A table holding inlined rows is refused, as [`Self::matching_rows`]
+    /// refuses it.
+    #[cfg(feature = "write")]
+    pub async fn live_rows_of(
+        &self,
+        state: &dyn Session,
+        data_file_id: i64,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> DataFusionResult<Option<LiveRows>> {
+        let inlined =
+            self.provider
+                .get_inlined_data(self.table_id, self.snapshot_id, &self.columns)?;
+        if inlined.iter().any(|batch| batch.num_rows() > 0) {
+            return Err(crate::DuckLakeError::Unsupported(format!(
+                "reading rows by position from a table with inlined rows is not supported; \
+                 {INLINED_DATA_REMEDIATION}"
+            ))
+            .into());
+        }
+        let Some(file) = self
+            .files()
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+            .into_iter()
+            .find(|file| file.data_file_id == data_file_id)
+        else {
+            return Ok(None);
+        };
+        let inlined_deletes = self.inlined_deletes_by_file()?;
+        let out_schema = rewrite_output_schema(&self.physical_schema);
+        let scan = self
+            .build_update_scan_filtered(state, &file, inlined_deletes.get(&file.data_file_id), None)
+            .await?;
+        let rows_per_batch = self
+            .file_batch_rows(state, &file, MATCHED_BATCH_BYTES)
+            .await?
+            .min(max_rows.max(1));
+        let context = with_batch_size(state, rows_per_batch);
+        let mut seen = HashSet::new();
+        let mut held = 0_usize;
+        let mut rows = Vec::new();
+        let mut positions = Vec::new();
+        let mut more = false;
+        let partitions = scan
+            .scan
+            .properties()
+            .output_partitioning()
+            .partition_count();
+        'read: for partition in 0..partitions {
+            let mut batches = scan.scan.execute(partition, Arc::clone(&context))?;
+            while let Some(batch) = futures::StreamExt::next(&mut batches).await {
+                if positions.len() >= max_rows || held >= max_bytes {
+                    more = true;
+                    break 'read;
+                }
+                let Some(rewritten) = rewrite_scanned_batch(
+                    &self.physical_schema,
+                    &out_schema,
+                    &scan,
+                    &batch?,
+                    None,
+                    &[],
+                )?
+                else {
+                    continue;
+                };
+                let columns = rewritten.batch.columns()[..self.physical_schema.fields().len()]
+                    .iter()
+                    .cloned()
+                    .map(compact)
+                    .collect::<DataFusionResult<Vec<_>>>()?;
+                let batch = RecordBatch::try_new(self.physical_schema.clone(), columns)?;
+                held = held.saturating_add(held_bytes(&batch, &mut seen));
+                rows.push(batch);
+                positions.extend(rewritten.positions);
+            }
+        }
+        let rows = match rows.len() {
+            0 => RecordBatch::new_empty(self.physical_schema.clone()),
+            1 => rows.remove(0),
+            _ => arrow::compute::concat_batches(&self.physical_schema, &rows)?,
+        };
+        Ok(Some(LiveRows {
+            rows: MatchedRows {
+                data_file_id: scan.data_file_id,
+                delete_file_id: scan.delete_file_id,
+                data_file_path: scan.source_path,
+                deleted: scan.existing_parquet_deletes.keys().copied().collect(),
+                rows,
+                positions,
+            },
+            more,
+        }))
+    }
+
     /// The table's data columns, without the synthetic `rowid`: what
     /// [`Self::matching_rows`] resolves its predicate against and returns.
     pub fn data_schema(&self) -> SchemaRef {
@@ -7248,6 +7352,16 @@ pub struct MatchedRows {
     pub rows: RecordBatch,
     /// Each row's physical position in the file, in the order of `rows`.
     pub positions: Vec<i64>,
+}
+
+/// What [`DuckLakeTable::live_rows_of`] read of one data file.
+#[cfg(feature = "write")]
+#[derive(Debug, Clone)]
+pub struct LiveRows {
+    /// The rows read, with what a delete file superseding the file's own needs.
+    pub rows: MatchedRows,
+    /// Whether the file may hold live rows after the last one read.
+    pub more: bool,
 }
 
 /// What [`DuckLakeTable::matching_rows_within`] read.

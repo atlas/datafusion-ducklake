@@ -4913,15 +4913,38 @@ pub struct StagedTableWrite {
     pub(crate) column_changes: Option<ColumnChanges>,
 }
 
-/// The top-level columns one stage adds to its table and ends on it, by name,
-/// as DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them: an
-/// added column takes a new column id, an ended one gets an `end_snapshot`, and
-/// every other column keeps its id. Staged by
+/// The columns one stage adds to its table and ends on it, each by its path
+/// (a top-level column's name alone, a struct's member after its struct's
+/// path), as DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record
+/// them: an added column takes a new column id, an ended one gets an
+/// `end_snapshot`, and every other column keeps its id. Staged by
 /// [`DuckLakeWriteTransaction::stage_columns`](crate::DuckLakeWriteTransaction::stage_columns).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ColumnChanges {
-    pub(crate) added: Vec<String>,
-    pub(crate) ended: Vec<String>,
+    pub(crate) added: Vec<Vec<String>>,
+    pub(crate) ended: Vec<Vec<String>>,
+}
+
+impl ColumnChanges {
+    /// Whether each of `columns` (depth first) is one the changes add, or is
+    /// nested in one.
+    pub(crate) fn added_nodes(&self, columns: &[CatalogColumnDef]) -> Vec<bool> {
+        let mut paths: Vec<Vec<String>> = Vec::with_capacity(columns.len());
+        let mut added = Vec::with_capacity(columns.len());
+        for column in columns {
+            let mut path = column
+                .parent_index
+                .map(|parent| paths[parent].clone())
+                .unwrap_or_default();
+            path.push(column.name.clone());
+            added.push(
+                column.parent_index.is_some_and(|parent| added[parent])
+                    || self.added.contains(&path),
+            );
+            paths.push(path);
+        }
+        added
+    }
 }
 
 /// `batches` with each top-level Arrow `Null` column (one with no type of its

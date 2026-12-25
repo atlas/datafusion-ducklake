@@ -2618,7 +2618,10 @@ async fn finalize_table_snapshot(
 /// the table was dropped, the commit is refused as a
 /// [`Conflict`](crate::DuckLakeError::Conflict). A column of the live
 /// partition key or sort key is not ended, and a column whose type the
-/// catalog's format does not hold is not added, as official refuses them.
+/// catalog's format does not hold is not added, as official refuses them; nor
+/// is a struct's member a sort key may read
+/// ([`refuse_ending_sorted_members`](crate::sort::refuse_ending_sorted_members)),
+/// which official ends.
 async fn validate_altered_table(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     write: &StagedTableWrite,
@@ -2646,32 +2649,39 @@ async fn validate_altered_table(
             write.table_id
         ))
     };
-    let ended_roots: Vec<i64> = sqlx::query_scalar(
-        "SELECT column_id FROM ducklake_column
-         WHERE table_id = $1 AND end_snapshot IS NULL AND parent_column IS NULL
-           AND column_name = ANY($2)",
+    // Each ended column found by its path, then every column nested in it.
+    let named: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT column_id, column_name, parent_column FROM ducklake_column
+         WHERE table_id = $1 AND end_snapshot IS NULL",
     )
     .bind(write.table_id)
-    .bind(&changes.ended)
     .fetch_all(&mut **tx)
     .await?;
-    if ended_roots.len() != changes.ended.len() {
-        return Err(conflict());
+    let mut ended = Vec::new();
+    for path in &changes.ended {
+        let mut parent = None;
+        for name in path {
+            parent = Some(
+                named
+                    .iter()
+                    .find(|(_, column, of)| column == name && *of == parent)
+                    .map(|(id, ..)| *id)
+                    .ok_or_else(conflict)?,
+            );
+        }
+        ended.extend(parent);
     }
-    let ended: Vec<i64> = sqlx::query_scalar(
-        "WITH RECURSIVE ended(column_id) AS (
-             SELECT unnest($2::BIGINT[])
-             UNION ALL
-             SELECT c.column_id FROM ducklake_column c
-             JOIN ended e ON c.parent_column = e.column_id
-             WHERE c.table_id = $1 AND c.end_snapshot IS NULL
-         )
-         SELECT column_id FROM ended",
-    )
-    .bind(write.table_id)
-    .bind(&ended_roots)
-    .fetch_all(&mut **tx)
-    .await?;
+    let mut at = 0;
+    while at < ended.len() {
+        let of = ended[at];
+        ended.extend(
+            named
+                .iter()
+                .filter(|(_, _, parent)| *parent == Some(of))
+                .map(|(id, ..)| *id),
+        );
+        at += 1;
+    }
     let keyed: Option<String> = sqlx::query_scalar(
         "SELECT c.column_name FROM ducklake_partition_column p
          JOIN ducklake_partition_info i
@@ -2696,8 +2706,20 @@ async fn validate_altered_table(
             .bind(write.table_id)
             .fetch_all(&mut **tx)
             .await?;
-        let names: Vec<&str> = changes.ended.iter().map(String::as_str).collect();
+        let names: Vec<&str> = changes
+            .ended
+            .iter()
+            .filter(|path| path.len() == 1)
+            .map(|path| path[0].as_str())
+            .collect();
         crate::sort::refuse_dropping_sort_columns(&keys, &names)?;
+        let members: Vec<&[String]> = changes
+            .ended
+            .iter()
+            .filter(|path| path.len() > 1)
+            .map(Vec::as_slice)
+            .collect();
+        crate::sort::refuse_ending_sorted_members(&keys, &members)?;
     }
 
     // The columns the stage keeps: every staged column but the added ones and
@@ -2711,12 +2733,8 @@ async fn validate_altered_table(
         )));
     }
     let mut kept = HashMap::new();
-    let mut added = vec![false; proposed.len()];
+    let added = changes.added_nodes(&proposed);
     for (index, column) in proposed.iter().enumerate() {
-        added[index] = match column.parent_index {
-            Some(parent) => added[parent],
-            None => changes.added.contains(&column.name),
-        };
         if !added[index] {
             let parent = column.parent_index.map(|parent| write.column_ids[parent]);
             kept.insert(write.column_ids[index], (column, parent));
@@ -2815,13 +2833,9 @@ async fn alter_columns_at_snapshot(
     .execute(&mut **tx)
     .await?;
     let proposed = catalog_column_defs(&write.columns)?;
-    let mut added = vec![false; proposed.len()];
+    let added = changes.added_nodes(&proposed);
     let mut added_ids = std::collections::BTreeSet::new();
     for (index, column) in proposed.iter().enumerate() {
-        added[index] = match column.parent_index {
-            Some(parent) => added[parent],
-            None => changes.added.contains(&column.name),
-        };
         if !added[index] {
             continue;
         }

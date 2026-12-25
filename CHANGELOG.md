@@ -87,8 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PostgresSingleCatalogMetadataWriter::drop_table_expecting` drops a table only while its tags
   hold what the drop expects, refusing it as `Conflict` otherwise.
 - `DuckLakeWriteTransaction::stage_columns` adds nullable columns to a table and ends columns
-  of it as DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them: an added
-  column takes a new column id and every other column keeps its id. The single-catalog
+  of it, each a `ColumnChange` named by its path, as DuckLake's `ALTER TABLE ... ADD COLUMN`
+  and `DROP COLUMN` record them: an added column takes a new column id and every other column
+  keeps its id. A struct column's member is added and ended in place (`ADD COLUMN s.x`,
+  `DROP COLUMN s.x`): the struct keeps its id, and files written before read an added member
+  as NULL. The single-catalog
   PostgreSQL writer commits the changes with the table's rows and deletes in one snapshot,
   against the commit's expected base snapshot; the other writers refuse them as `Unsupported`.
   A column added under the name of one the change ends is a new column, of any type, under a

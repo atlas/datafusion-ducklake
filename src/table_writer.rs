@@ -1057,6 +1057,37 @@ pub struct DuckLakeWriteTransaction<'a> {
     unstaged: Vec<ObjectPath>,
 }
 
+/// One change of a table's columns that
+/// [`DuckLakeWriteTransaction::stage_columns`] stages.
+#[derive(Debug, Clone, Copy)]
+pub enum ColumnChange<'a> {
+    /// Adds `field` at the top level, `within` empty, or as the last member of
+    /// the struct column at the path `within` (`["s"]` for `s`, `["s", "t"]`
+    /// for `s.t`), with the initial default every row written before reads, or
+    /// NULL without one.
+    Add {
+        within: &'a [&'a str],
+        field: &'a Field,
+        initial_default: Option<&'a str>,
+    },
+    /// Ends the column at the path, a top-level one's name alone (`["name"]`)
+    /// or a struct's member after its struct's path (`["s", "x"]`).
+    End(&'a [&'a str]),
+}
+
+/// The field at `path` of `schema`, through its struct columns, by exact name.
+fn struct_member<'a>(schema: &'a Schema, path: &[&str]) -> Option<&'a Field> {
+    let (first, rest) = path.split_first()?;
+    let mut field = schema.fields().iter().find(|field| field.name() == first)?;
+    for name in rest {
+        let DataType::Struct(members) = field.data_type() else {
+            return None;
+        };
+        field = members.iter().find(|member| member.name() == name)?;
+    }
+    Some(field.as_ref())
+}
+
 /// A table whose columns a stage of a transaction changes, with its columns
 /// and their field ids after the change.
 #[derive(Debug)]
@@ -4405,25 +4436,31 @@ impl DuckLakeWriteTransaction<'_> {
 
     /// Stages changes to the columns of the live table
     /// `schema_name.table_name`, read with the columns of `table_schema`, as
-    /// DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them.
-    /// Each of `added`, a column, which must be nullable, and the literal its
-    /// rows before it read as (its `initial_default`, as
-    /// `ADD COLUMN ... DEFAULT` records one), takes a new column id, and files
-    /// and inlined rows written before read it as that literal, or NULL
-    /// without one; no row is written for it. A write that omits the column
-    /// gives it NULL (no `default_value` is recorded). Only a VARCHAR,
-    /// BOOLEAN, integer or float column takes a literal; it must decode as the
-    /// column's stored type, a float as a finite one, and may not spell `NULL`,
-    /// which DuckLake reads as no default. The catalog keeps the decoded
-    /// value's own text (`TRUE` as `true`, `0.10` as `0.1`). Later stages of
-    /// the table in the same transaction write its rows with the columns after
-    /// the change. Each column named in `ended` gets an
-    /// `end_snapshot`; its values stay in the files written before until they
-    /// expire. A column of `added` may take the name of one in `ended`, as
-    /// `DROP COLUMN` and then `ADD COLUMN` in one DuckDB transaction do: it is
-    /// a new column, of any type, under a new column id, and files written
-    /// before read it as its own literal, or NULL. Every other column keeps its id, so every file
-    /// of the table still resolves its columns.
+    /// DuckLake's `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` record them,
+    /// a struct's members included (`ADD COLUMN s.x`, `DROP COLUMN s.x`).
+    ///
+    /// Each [`ColumnChange::Add`] adds a column, which must be nullable, at the
+    /// top level or as the last member of a struct column the table keeps. It
+    /// takes a new column id, and files and inlined rows written before read it
+    /// as its initial default (as `ADD COLUMN ... DEFAULT` records one), or
+    /// NULL without one; no row is written for it. A write that omits the
+    /// column gives it NULL (no `default_value` is recorded). Only a top-level
+    /// VARCHAR, BOOLEAN, integer or float column takes an initial default; it
+    /// must decode as the column's stored type, a float as a finite one, and
+    /// may not spell `NULL`, which DuckLake reads as no default. The catalog
+    /// keeps the decoded value's own text (`TRUE` as `true`, `0.10` as `0.1`).
+    /// A member takes none.
+    ///
+    /// Each [`ColumnChange::End`] gives a column, and every column nested in
+    /// it, an `end_snapshot`; its values stay in the files written before
+    /// until they expire. A struct keeps at least one member. A top-level
+    /// column added may take the name of one ended, as `DROP COLUMN` and then
+    /// `ADD COLUMN` in one DuckDB transaction do: it is a new column, of any
+    /// type, under a new column id, and files written before read it as its
+    /// own initial default, or NULL. A member takes no name its struct has or
+    /// had in the change. Every other column, a struct whose members change
+    /// included, keeps its id, so every file of the table still resolves its
+    /// columns.
     ///
     /// Returns the table's schema after the changes. The table's later stages
     /// in this transaction, its rows and deletes, are staged with that schema
@@ -4445,62 +4482,181 @@ impl DuckLakeWriteTransaction<'_> {
         schema_name: &str,
         table_name: &str,
         table_schema: &Schema,
-        added: &[(Field, Option<String>)],
-        ended: &[&str],
+        changes: &[ColumnChange<'_>],
     ) -> Result<SchemaRef> {
         let refuse = |why: String| {
             Err(crate::DuckLakeError::InvalidConfig(format!(
                 "column changes of {schema_name}.{table_name}: {why}"
             )))
         };
-        if added.is_empty() && ended.is_empty() {
+        if changes.is_empty() {
             return refuse("no column is added or ended".to_string());
         }
-        let mut ended_names = std::collections::HashSet::new();
-        for name in ended {
-            if !table_schema
-                .fields()
-                .iter()
-                .any(|field| field.name() == name)
-            {
-                return refuse(format!("the table has no column '{name}' to end"));
-            }
-            if !ended_names.insert(*name) {
-                return refuse(format!("column '{name}' is ended twice"));
+        let owned = |path: &[&str]| {
+            path.iter()
+                .map(|name| (*name).to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut ended: Vec<Vec<String>> = Vec::new();
+        let mut added: Vec<(Vec<String>, &Field, Option<&str>)> = Vec::new();
+        for change in changes {
+            match change {
+                ColumnChange::End(path) => {
+                    if struct_member(table_schema, path).is_none() {
+                        return refuse(format!(
+                            "the table has no column '{}' to end",
+                            path.join(".")
+                        ));
+                    }
+                    if ended.contains(&owned(path)) {
+                        return refuse(format!("column '{}' is ended twice", path.join(".")));
+                    }
+                    ended.push(owned(path));
+                },
+                ColumnChange::Add {
+                    within,
+                    field,
+                    initial_default,
+                } => {
+                    if !field.is_nullable() {
+                        return refuse(format!(
+                            "an added column is nullable, and '{}' is not",
+                            field.name()
+                        ));
+                    }
+                    if !within.is_empty() {
+                        if initial_default.is_some() {
+                            return refuse(format!(
+                                "member '{}' of '{}' is added with no initial default",
+                                field.name(),
+                                within.join(".")
+                            ));
+                        }
+                        if !matches!(
+                            struct_member(table_schema, within).map(Field::data_type),
+                            Some(DataType::Struct(_))
+                        ) {
+                            return refuse(format!(
+                                "the table has no struct column '{}' to add '{}' to",
+                                within.join("."),
+                                field.name()
+                            ));
+                        }
+                    }
+                    let mut path = owned(within);
+                    path.push(field.name().clone());
+                    added.push((path, *field, *initial_default));
+                },
             }
         }
-        // A name the change ends is free for a column it adds.
-        let mut names = table_schema
+        // Whether `path` is a column the change ends or one nested in it.
+        let ends = |path: &[String]| {
+            ended
+                .iter()
+                .any(|end| path.len() >= end.len() && path[..end.len()] == end[..])
+        };
+        if let Some(end) = ended.iter().find(|end| ends(&end[..end.len() - 1])) {
+            return refuse(format!(
+                "column '{}' is ended with the column it is nested in",
+                end.join(".")
+            ));
+        }
+        // A name the change ends at the top level is free for a column it
+        // adds there; a struct's member names stay taken in the change.
+        let lowercase = |path: &[String]| {
+            path.iter()
+                .map(|name| name.to_lowercase())
+                .collect::<Vec<_>>()
+        };
+        let mut taken = std::collections::HashSet::new();
+        let mut unvisited: Vec<(Vec<String>, &Arc<Field>)> = table_schema
             .fields()
             .iter()
-            .filter(|field| !ended_names.contains(field.name().as_str()))
-            .map(|field| field.name().to_lowercase())
-            .collect::<std::collections::HashSet<_>>();
-        let ended_lowercase = ended_names
-            .iter()
-            .map(|name| name.to_lowercase())
-            .collect::<std::collections::HashSet<_>>();
-        for (field, _) in added {
-            if !field.is_nullable() {
+            .map(|field| (vec![field.name().clone()], field))
+            .collect();
+        while let Some((path, field)) = unvisited.pop() {
+            if let DataType::Struct(members) = field.data_type() {
+                unvisited.extend(members.iter().map(|member| {
+                    let mut at = path.clone();
+                    at.push(member.name().clone());
+                    (at, member)
+                }));
+            }
+            if !ended
+                .iter()
+                .any(|end| end.len() == 1 && path[..1] == end[..])
+            {
+                taken.insert(lowercase(&path));
+            }
+        }
+        for (path, field, _) in &added {
+            if ends(&path[..path.len() - 1]) {
                 return refuse(format!(
-                    "an added column is nullable, and '{}' is not",
-                    field.name()
+                    "member '{}' is added to a column the change ends",
+                    path.join(".")
                 ));
             }
-            if !names.insert(field.name().to_lowercase()) {
+            if !taken.insert(lowercase(path)) {
                 return refuse(format!(
                     "column '{}' is named as a column the table has or had in this change",
                     field.name()
                 ));
             }
         }
-        let fields = table_schema
-            .fields()
-            .iter()
-            .filter(|field| !ended_names.contains(field.name().as_str()))
-            .cloned()
-            .chain(added.iter().map(|(field, _)| Arc::new(field.clone())))
-            .collect::<Vec<_>>();
+        // The fields the table keeps, each struct without its ended members
+        // and with its added ones last, then the added top-level columns.
+        fn changed(
+            field: &Arc<Field>,
+            path: &[String],
+            ended: &[Vec<String>],
+            added: &[(Vec<String>, &Field, Option<&str>)],
+        ) -> std::result::Result<Arc<Field>, String> {
+            let DataType::Struct(members) = field.data_type() else {
+                return Ok(Arc::clone(field));
+            };
+            let mut kept = Vec::with_capacity(members.len());
+            for member in members {
+                let mut at = path.to_vec();
+                at.push(member.name().clone());
+                if !ended.contains(&at) {
+                    kept.push(changed(member, &at, ended, added)?);
+                }
+            }
+            let joined = added
+                .iter()
+                .filter(|(at, ..)| at.len() == path.len() + 1 && at[..path.len()] == path[..])
+                .map(|(_, member, _)| Arc::new((*member).clone()));
+            kept.extend(joined);
+            if kept.is_empty() {
+                return Err(format!(
+                    "struct '{}' keeps at least one member",
+                    path.join(".")
+                ));
+            }
+            Ok(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Struct(kept.into())),
+            ))
+        }
+        let mut fields = Vec::with_capacity(table_schema.fields().len() + added.len());
+        for field in table_schema.fields() {
+            let path = vec![field.name().clone()];
+            if ended.contains(&path) {
+                continue;
+            }
+            match changed(field, &path, &ended, &added) {
+                Ok(field) => fields.push(field),
+                Err(why) => return refuse(why),
+            }
+        }
+        let top_level: Vec<_> = added.iter().filter(|(path, ..)| path.len() == 1).collect();
+        fields.extend(
+            top_level
+                .iter()
+                .map(|(_, field, _)| Arc::new((*field).clone())),
+        );
         if fields.is_empty() {
             return refuse("a table keeps at least one column".to_string());
         }
@@ -4518,6 +4674,11 @@ impl DuckLakeWriteTransaction<'_> {
                 "{schema_name}.{table_name}"
             )));
         }
+        let ended_lowercase = ended
+            .iter()
+            .filter(|path| path.len() == 1)
+            .map(|path| path[0].to_lowercase())
+            .collect::<std::collections::HashSet<_>>();
         // A column added under the name of one the change ends is no live
         // column: it keeps its own nullability, and is matched to no live
         // column's id, so it takes a new id.
@@ -4541,9 +4702,9 @@ impl DuckLakeWriteTransaction<'_> {
             validated.metadata().clone(),
         );
         let mut columns = arrow_schema_to_column_defs(&validation_schema)?;
-        // The added columns come last, in order.
-        let kept = columns.len() - added.len();
-        for (column, (_, initial_default)) in columns[kept..].iter_mut().zip(added) {
+        // The added top-level columns come last, in order.
+        let kept = columns.len() - top_level.len();
+        for (column, (_, _, initial_default)) in columns[kept..].iter_mut().zip(&top_level) {
             column.initial_default = match initial_default {
                 Some(value) => match canonical_initial_default(column, value) {
                     Ok(canonical) => Some(canonical),
@@ -4576,11 +4737,8 @@ impl DuckLakeWriteTransaction<'_> {
         prepared.write.columns = columns;
         prepared.write.column_ids = setup.field_ids;
         prepared.write.column_changes = Some(ColumnChanges {
-            added: added
-                .iter()
-                .map(|(field, _)| field.name().clone())
-                .collect(),
-            ended: ended.iter().map(|name| (*name).to_string()).collect(),
+            added: added.into_iter().map(|(path, ..)| path).collect(),
+            ended,
         });
         self.add_stage(prepared).map_err(|(error, _)| error)?;
         Ok(after)
@@ -4614,15 +4772,16 @@ impl DuckLakeWriteTransaction<'_> {
                 .column_changes
                 .iter()
                 .flat_map(|changes| {
-                    let ended: std::collections::HashSet<String> = changes
-                        .ended
-                        .iter()
-                        .map(|name| name.to_lowercase())
-                        .collect();
-                    changes
-                        .added
-                        .iter()
-                        .map(|name| name.to_lowercase())
+                    let top_level = |paths: &[Vec<String>]| -> Vec<String> {
+                        paths
+                            .iter()
+                            .filter(|path| path.len() == 1)
+                            .map(|path| path[0].to_lowercase())
+                            .collect()
+                    };
+                    let ended = top_level(&changes.ended);
+                    top_level(&changes.added)
+                        .into_iter()
                         .filter(move |name| ended.contains(name))
                 })
                 .collect(),

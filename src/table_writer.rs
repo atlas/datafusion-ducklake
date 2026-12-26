@@ -1057,6 +1057,16 @@ pub struct DuckLakeWriteTransaction<'a> {
     unstaged: Vec<ObjectPath>,
 }
 
+/// One data file's live rows that
+/// [`DuckLakeWriteTransaction::stage_rewritten_rows`] writes anew: what
+/// [`DuckLakeTable::live_rows_of`](crate::DuckLakeTable::live_rows_of) read
+/// of it, and the rows that replace them, in the same order.
+#[derive(Debug, Clone, Copy)]
+pub struct RewrittenFile<'a> {
+    pub read: &'a crate::LiveRows,
+    pub rows: &'a RecordBatch,
+}
+
 /// One change of a table's columns that
 /// [`DuckLakeWriteTransaction::stage_columns`] stages.
 #[derive(Debug, Clone, Copy)]
@@ -4275,6 +4285,168 @@ impl DuckLakeWriteTransaction<'_> {
             .await;
         self.join_with_deletes(prepared, delete_paths, positional_deletes, inlined_deletes)
             .await
+    }
+
+    /// Stages `files` of `table`, each the live rows of one data file read at
+    /// its snapshot ([`DuckLakeTable::live_rows_of`](crate::DuckLakeTable::live_rows_of))
+    /// with the rows that replace them, in the same order, as an `UPDATE`
+    /// writes its new row versions: the rows are written anew in Parquet files
+    /// that embed each one's row id, in the table's sort order, so each keeps
+    /// its row lineage and the table's changes and every reader see the same
+    /// row, its values changed; and each file takes a delete file of the
+    /// positions it deleted and those the rows were read at, exactly, which
+    /// removes the versions they replace. The rows are in the table's data
+    /// columns, which the commit refuses as changed if they are not the
+    /// table's then. A file whose rows are not as many as it read, or that
+    /// read a position it had deleted, is refused, and nothing is staged.
+    ///
+    /// The transaction takes ownership of the delete files and the data files
+    /// it writes.
+    pub async fn stage_rewritten_rows(
+        &mut self,
+        table: &crate::DuckLakeTable,
+        schema_name: &str,
+        table_name: &str,
+        files: &[RewrittenFile<'_>],
+    ) -> Result<()> {
+        for file in files {
+            let read = &file.read.rows;
+            if file.rows.num_rows() != read.positions.len()
+                || file.read.row_ids.len() != read.positions.len()
+            {
+                return Err(crate::DuckLakeError::InvalidConfig(format!(
+                    "{} rows rewrite {} read at {} positions",
+                    file.rows.num_rows(),
+                    file.read.row_ids.len(),
+                    read.positions.len()
+                )));
+            }
+            let deleted: std::collections::HashSet<i64> = read.deleted.iter().copied().collect();
+            if read
+                .positions
+                .iter()
+                .any(|position| deleted.contains(position))
+            {
+                return Err(crate::DuckLakeError::InvalidConfig(
+                    "a rewritten row was read at a position its file deleted".to_string(),
+                ));
+            }
+        }
+        let writer = self.writer_for(schema_name, table_name).into_owned();
+        let mut deletes = Vec::new();
+        for file in files
+            .iter()
+            .filter(|file| !file.read.rows.positions.is_empty())
+        {
+            let read = &file.read.rows;
+            let mut positions: Vec<i64> = read
+                .deleted
+                .iter()
+                .chain(&read.positions)
+                .copied()
+                .collect();
+            positions.sort_unstable();
+            positions.dedup();
+            match writer
+                .write_delete_file(schema_name, table_name, &read.data_file_path, &positions)
+                .await
+            {
+                Ok(delete) => deletes.push(DeleteFileEntry {
+                    data_file_id: read.data_file_id,
+                    expected_prev_delete_file: read.delete_file_id,
+                    delete,
+                }),
+                Err(error) => {
+                    let written = self.delete_paths(schema_name, table_name, &deletes)?;
+                    self.unstaged.extend(written);
+                    return Err(error);
+                },
+            }
+        }
+        let delete_paths = self.delete_paths(schema_name, table_name, &deletes)?;
+        let physical = table.data_schema();
+        let rows: Vec<(&RecordBatch, &[i64])> = files
+            .iter()
+            .filter(|file| file.rows.num_rows() > 0)
+            .map(|file| (file.rows, file.read.row_ids.as_slice()))
+            .collect();
+        let data_files = match rows.is_empty() {
+            true => Ok(Vec::new()),
+            false => {
+                self.write_with_row_ids(table, schema_name, table_name, &rows)
+                    .await
+            },
+        };
+        let data_files = match data_files {
+            Ok(files) => files,
+            Err(error) => {
+                self.unstaged.extend(delete_paths);
+                return Err(error);
+            },
+        };
+        let data = match data_files.is_empty() {
+            true => StagedTableData::None,
+            false => StagedTableData::Files(data_files),
+        };
+        self.stage_row_mutation(
+            schema_name,
+            table_name,
+            table.table_id(),
+            table.column_ids(),
+            physical.as_ref(),
+            table.snapshot(),
+            data,
+            None,
+            Vec::new(),
+            deletes,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// `rows`, each batch with its row ids, sorted by the table's sort key as a
+    /// compaction sorts its output, written to files that embed the row ids
+    /// and uploaded without committing them; the files are removed when writing
+    /// fails.
+    async fn write_with_row_ids(
+        &self,
+        table: &crate::DuckLakeTable,
+        schema_name: &str,
+        table_name: &str,
+        rows: &[(&RecordBatch, &[i64])],
+    ) -> Result<Vec<DataFileInfo>> {
+        let physical = table.data_schema();
+        let with_ids = crate::table::rewrite_output_schema(&physical);
+        let batches = rows
+            .iter()
+            .map(|(batch, ids)| {
+                let mut columns = batch.columns().to_vec();
+                columns.push(Arc::new(arrow::array::Int64Array::from(ids.to_vec())));
+                RecordBatch::try_new(Arc::clone(&with_ids), columns)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let ordering = crate::compaction::compaction_ordering(
+            physical.as_ref(),
+            table.live_sort_spec()?.as_ref(),
+        )?;
+        let sorted = crate::compaction::sorted_rewrite_batches(
+            Arc::new(datafusion::execution::TaskContext::default()),
+            batches,
+            ordering.as_ref(),
+        )?;
+        let session = self
+            .writer_for(schema_name, table_name)
+            .begin_write_with_embedded_rowid(
+                schema_name,
+                table_name,
+                physical.as_ref(),
+                WriteMode::Append,
+            )?
+            .with_base_snapshot_id(table.snapshot());
+        Ok(crate::update_exec::write_rewritten_stream(session, sorted).await?)
     }
 
     /// The object paths of `positional_deletes`' delete files.

@@ -208,7 +208,7 @@ pub use table::DuckLakeTable;
 #[cfg(feature = "write")]
 pub use table::MatchedRows;
 #[cfg(feature = "write")]
-pub use table::{MATCHED_BATCH_BYTES, RowsWithin};
+pub use table::{LiveRows, MATCHED_BATCH_BYTES, RowsWithin};
 pub use table_change_keys::ChangedKey;
 pub use table_functions::register_ducklake_functions;
 #[cfg(feature = "write")]
@@ -273,7 +273,8 @@ pub use sql::execute_ducklake_sql;
 #[cfg(feature = "write")]
 pub use table_writer::{
     ColumnChange, ColumnWriteOptions, DuckLakeTableWriter, DuckLakeWriteOptions,
-    DuckLakeWriteTransaction, InlinedFlushPolicy, TableWriteOptions, TableWriteSession, WriteLane,
+    DuckLakeWriteTransaction, InlinedFlushPolicy, RewrittenFile, TableWriteOptions,
+    TableWriteSession, WriteLane,
 };
 #[cfg(feature = "write")]
 pub use update_exec::DuckLakeUpdateExec;

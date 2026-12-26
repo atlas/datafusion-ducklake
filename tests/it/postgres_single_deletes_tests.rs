@@ -22,8 +22,8 @@ use datafusion_ducklake::metadata_writer::{
 };
 use datafusion_ducklake::{
     DuckLakeCatalog, DuckLakeError, DuckLakeTable, DuckLakeTableWriter, LakePool,
-    PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, RowsWithin, TableWriteOptions,
-    register_ducklake_functions,
+    PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, RewrittenFile, RowsWithin,
+    TableWriteOptions, register_ducklake_functions,
 };
 
 const LAKE: &str = "lake";
@@ -1206,24 +1206,15 @@ async fn lineage(pool: &PgPool) -> Vec<(i64, i64, String)> {
         .collect()
 }
 
-/// Writes `live`'s rows of `table` again, each name upper-cased, with the delete file that
-/// removes them, in one snapshot.
-async fn rewritten(
-    pool: &PgPool,
-    data: &TempDir,
-    table: &DuckLakeTable,
-    live: &datafusion_ducklake::LiveRows,
-) {
-    let writer =
-        DuckLakeTableWriter::new(writer(pool, data).await, Arc::new(LocalFileSystem::new()))
-            .unwrap();
+/// `live`'s rows of `table`, each name upper-cased.
+fn upper_cased(table: &DuckLakeTable, live: &datafusion_ducklake::LiveRows) -> RecordBatch {
     let names = arrow::compute::cast(live.rows.rows.column(1), &DataType::Utf8).unwrap();
     let names = names.as_any().downcast_ref::<StringArray>().unwrap();
     let upper: Vec<String> = names
         .iter()
         .map(|name| name.unwrap().to_uppercase())
         .collect();
-    let rows = RecordBatch::try_new(
+    RecordBatch::try_new(
         table.data_schema(),
         vec![
             live.rows.rows.column(0).clone(),
@@ -1232,31 +1223,34 @@ async fn rewritten(
             )),
         ],
     )
-    .unwrap();
-    let mut positions: Vec<i64> = live
-        .rows
-        .deleted
-        .iter()
-        .chain(&live.rows.positions)
-        .copied()
-        .collect();
-    positions.sort_unstable();
-    let delete = writer
-        .write_delete_file("main", "t", &live.rows.data_file_path, &positions)
-        .await
-        .unwrap();
-    let entry = DeleteFileEntry {
-        data_file_id: live.rows.data_file_id,
-        expected_prev_delete_file: live.rows.delete_file_id,
-        delete,
-    };
+    .unwrap()
+}
+
+/// Stages `rows` in place of `live`'s rows of `table`, in one snapshot.
+async fn rewrite(
+    pool: &PgPool,
+    data: &TempDir,
+    table: &DuckLakeTable,
+    live: &datafusion_ducklake::LiveRows,
+    rows: &RecordBatch,
+) -> datafusion_ducklake::Result<()> {
+    let writer =
+        DuckLakeTableWriter::new(writer(pool, data).await, Arc::new(LocalFileSystem::new()))
+            .unwrap();
     let at = TableWriteOptions::new().with_expected_base_snapshot_id(table.snapshot());
     let mut transaction = writer.transaction().with_options(&at);
     transaction
-        .stage_rewritten_rows(table, "main", "t", &[rows], &live.row_ids, &[entry])
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
+        .stage_rewritten_rows(
+            table,
+            "main",
+            "t",
+            &[RewrittenFile {
+                read: live,
+                rows,
+            }],
+        )
+        .await?;
+    transaction.commit().await.map(|_| ())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1265,68 +1259,102 @@ async fn a_file_rewritten_in_bounded_reads_keeps_each_rows_rowid() {
     let (pool, _container) = database().await.unwrap();
     let data = TempDir::new().unwrap();
     seed(&pool, &data).await;
+    // A second file, whose rowids start after the first's rows, with a row deleted: its
+    // rowids are not its positions.
+    let more = RecordBatch::try_new(
+        Arc::new(schema()),
+        vec![
+            Arc::new(Int64Array::from_iter_values(5..=8)),
+            Arc::new(StringArray::from(vec!["e", "f", "g", "h"])),
+        ],
+    )
+    .unwrap();
+    DuckLakeTableWriter::new(writer(&pool, &data).await, Arc::new(LocalFileSystem::new()))
+        .unwrap()
+        .append_table("main", "t", &[more])
+        .await
+        .unwrap();
     let ctx = session(&pool, &data).await;
+    assert_eq!(
+        affected(&ctx, "DELETE FROM lake.main.t WHERE id = 6").await,
+        1
+    );
     let before = lineage(&pool).await;
+    let rowid = |id: i64| before.iter().find(|row| row.1 == id).unwrap().0;
     let opened = table(&pool).await;
     let lake = opened.downcast_ref::<DuckLakeTable>().unwrap();
-    let [seeded] = <[_; 1]>::try_from(lake.files().unwrap()).unwrap();
+    let files = lake.files().unwrap();
+    let second = files
+        .iter()
+        .max_by_key(|file| file.data_file_id)
+        .unwrap()
+        .clone();
+    assert!(second.delete_file.is_some());
 
     // A read of no rows or no bytes would make no progress.
     for (rows, bytes) in [(0, 1 << 20), (2, 0)] {
         assert!(
-            lake.live_rows_of(&ctx.state(), seeded.data_file_id, rows, bytes)
+            lake.live_rows_of(&ctx.state(), second.data_file_id, rows, bytes)
                 .await
                 .is_err()
         );
     }
 
-    // The first two rows, each with the rowid it reads with, written again.
+    // The first two live rows, past the deleted one, each with the rowid it reads with.
     let first = lake
-        .live_rows_of(&ctx.state(), seeded.data_file_id, 2, 1 << 20)
+        .live_rows_of(&ctx.state(), second.data_file_id, 2, 1 << 20)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first.rows.positions, [0, 1]);
+    assert_eq!(first.rows.positions, [0, 2]);
+    assert_eq!(first.rows.deleted, [1].into());
     assert!(first.more);
-    assert_eq!(first.row_ids, [before[0].0, before[1].0]);
-    rewritten(&pool, &data, lake, &first).await;
+    assert_eq!(first.row_ids, [rowid(5), rowid(7)]);
+    assert_ne!(first.row_ids, first.rows.positions);
 
-    // The next read skips the rows the delete file now masks, and the rewritten rows
-    // keep their rowids, in a file that embeds them.
+    // Rows that are not as many as were read are refused.
+    let rows = upper_cased(lake, &first);
+    assert!(
+        rewrite(&pool, &data, lake, &first, &rows.slice(0, 1))
+            .await
+            .is_err()
+    );
+    rewrite(&pool, &data, lake, &first, &rows).await.unwrap();
+
+    // The rewritten rows keep their rowids with their new values, in a file of their own,
+    // and the next read skips the rows the file's delete file now masks.
     let opened = table(&pool).await;
     let lake = opened.downcast_ref::<DuckLakeTable>().unwrap();
+    let files = lake.files().unwrap();
+    assert_eq!(files.len(), 3);
     let next = lake
-        .live_rows_of(&ctx.state(), seeded.data_file_id, 4, 1 << 20)
+        .live_rows_of(&ctx.state(), second.data_file_id, 4, 1 << 20)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(next.rows.positions, [2, 3]);
+    assert_eq!(next.rows.positions, [3]);
     assert!(!next.more);
-    assert_eq!(next.rows.deleted, [0, 1].into());
+    assert_eq!(next.rows.deleted, [0, 1, 2].into());
+    assert_eq!(next.row_ids, [rowid(8)]);
     let after = lineage(&pool).await;
-    assert_eq!(
-        after,
-        [
-            (before[0].0, 1, "A".into()),
-            (before[1].0, 2, "B".into()),
-            before[2].clone(),
-            before[3].clone(),
-        ]
-    );
+    let expected: Vec<_> = before
+        .iter()
+        .map(|(rowid, id, name)| match id {
+            5 | 7 => (*rowid, *id, name.to_uppercase()),
+            _ => (*rowid, *id, name.clone()),
+        })
+        .collect();
+    assert_eq!(after, expected);
 
     // A file of rows with embedded rowids, rewritten again, keeps them too.
-    let embedded = lake
-        .files()
-        .unwrap()
-        .into_iter()
-        .find(|file| file.data_file_id != seeded.data_file_id)
-        .unwrap();
+    let embedded = files.iter().max_by_key(|file| file.data_file_id).unwrap();
     let again = lake
         .live_rows_of(&ctx.state(), embedded.data_file_id, 4, 1 << 20)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(again.row_ids, [before[0].0, before[1].0]);
-    rewritten(&pool, &data, lake, &again).await;
+    assert_eq!(again.row_ids, [rowid(5), rowid(7)]);
+    let rows = upper_cased(lake, &again);
+    rewrite(&pool, &data, lake, &again, &rows).await.unwrap();
     assert_eq!(lineage(&pool).await, after);
 }

@@ -3985,13 +3985,20 @@ impl DuckLakeTable {
 
     /// Whether the table holds inlined rows at its snapshot: rows kept in the
     /// catalog rather than in any data file, which [`Self::live_rows_of`] and
-    /// [`Self::matching_rows`] refuse.
+    /// [`Self::matching_rows`] refuse. It reads at most one row, of no column.
     #[cfg(feature = "write")]
     pub fn holds_inlined_rows(&self) -> DataFusionResult<bool> {
-        let inlined =
-            self.provider
-                .get_inlined_data(self.table_id, self.snapshot_id, &self.columns)?;
-        Ok(inlined.iter().any(|batch| batch.num_rows() > 0))
+        // One row of no column, which the built-in providers ask the catalog for
+        // alone.
+        let page = self.provider.read_inlined_rows_page(
+            self.table_id,
+            &[],
+            crate::metadata_provider::InlinedRowSelection::VisibleAt(self.snapshot_id),
+            None,
+            None,
+            1,
+        )?;
+        Ok(page.iter().any(|rows| !rows.row_ids.is_empty()))
     }
 
     /// The live rows of data file `data_file_id`, in the order of their
@@ -3999,9 +4006,11 @@ impl DuckLakeTable {
     /// row id, read until they reach `max_rows` rows or an estimate of
     /// `max_bytes` of what the read holds: the rows decoded and the copy that
     /// joins them, their positions and row ids, and the file's deleted
-    /// positions, as [`Self::matching_rows_within`] counts them. The batch
-    /// that reaches either bound is the last read, and the first is always
-    /// read, so a step that rewrites the rows it read makes progress. The read
+    /// positions, as [`Self::matching_rows_within`] counts them. At most
+    /// `max_rows` rows are returned; the byte bound is checked before each
+    /// batch, of at most `max_bytes` and [`MATCHED_BATCH_BYTES`], so the read
+    /// may pass it by up to one batch. The first batch is always read, so a
+    /// step that rewrites the rows it read makes progress. The read
     /// decodes only the rows no delete masks, so a rewrite that removes the
     /// rows it read and writes them again
     /// ([`DuckLakeWriteTransaction::stage_rewritten_rows`](crate::DuckLakeWriteTransaction::stage_rewritten_rows))
@@ -4066,7 +4075,7 @@ impl DuckLakeTable {
             .build_update_scan_selecting(state, &file, false, inlined, None, Some(selection))
             .await?;
         let rows_per_batch = self
-            .file_batch_rows(state, &file, MATCHED_BATCH_BYTES)
+            .file_batch_rows(state, &file, MATCHED_BATCH_BYTES.min(max_bytes))
             .await?
             .min(max_rows);
         let context = with_batch_size(state, rows_per_batch);
@@ -4128,10 +4137,23 @@ impl DuckLakeTable {
                     .cloned()
                     .map(compact)
                     .collect::<DataFusionResult<Vec<_>>>()?;
-                let batch = RecordBatch::try_new(self.physical_schema.clone(), columns)?;
+                let mut batch = RecordBatch::try_new(self.physical_schema.clone(), columns)?;
+                let mut read = rewritten.positions;
+                // Rows past `max_rows` are left to the next read: the row bound is exact.
+                let room = max_rows - positions.len();
+                let full = batch.num_rows() > room;
+                if full {
+                    batch = batch.slice(0, room);
+                    read.truncate(room);
+                    row_ids.truncate(positions.len() + room);
+                }
                 decoded = decoded.saturating_add(held_bytes(&batch, &mut seen));
                 rows.push(batch);
-                positions.extend(rewritten.positions);
+                positions.extend(read);
+                if full {
+                    more = true;
+                    break 'read;
+                }
             }
         }
         let rows = match rows.len() {

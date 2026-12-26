@@ -3989,7 +3989,7 @@ impl DuckLakeTable {
     /// inlined rows, none of their columns: one row from a provider that pages
     /// the catalog, as the built-in SQLite and PostgreSQL ones do, and every
     /// visible row from one that does not
-    /// ([`MetadataProvider::read_inlined_rows_page`](crate::metadata_provider::MetadataProvider::read_inlined_rows_page)'s
+    /// ([`crate::metadata_provider::MetadataProvider::read_inlined_rows_page`]'s
     /// default).
     #[cfg(feature = "write")]
     pub fn holds_inlined_rows(&self) -> DataFusionResult<bool> {

@@ -326,7 +326,13 @@ fn build_inlined_batch(
         };
         arrays.push(array);
     }
-    Ok(RecordBatch::try_new(schema.clone(), arrays)?)
+    // The row count holds the rows of a read of no column.
+    let options = arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(n));
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        arrays,
+        &options,
+    )?)
 }
 
 /// An inlined float: DuckDB's text of the value (`0.5`, `inf`, `-inf`, `nan`,

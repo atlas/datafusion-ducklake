@@ -1358,3 +1358,56 @@ async fn a_file_rewritten_in_bounded_reads_keeps_each_rows_rowid() {
     rewrite(&pool, &data, lake, &again, &rows).await.unwrap();
     assert_eq!(lineage(&pool).await, after);
 }
+
+/// A table holding an inlined row says so, and a read of a file's live rows refuses it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_table_holding_an_inlined_row_refuses_a_read_of_a_files_live_rows() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    seed(&pool, &data).await;
+    let ctx = session(&pool, &data).await;
+    let opened = table(&pool).await;
+    let lake = opened.downcast_ref::<DuckLakeTable>().unwrap();
+    assert!(!lake.holds_inlined_rows().unwrap());
+    let [seeded] = <[_; 1]>::try_from(lake.files().unwrap()).unwrap();
+
+    // A writer that inlines, as DuckDB does, keeps a small insert in the catalog; this
+    // crate's single-catalog writer writes every insert to a file, so the row is laid out
+    // as such a writer lays it out.
+    let (table_id, snapshot, version): (i64, i64, i64) = sqlx::query_as(
+        "SELECT t.table_id, s.snapshot_id, s.schema_version
+         FROM lake.ducklake_table t,
+              (SELECT snapshot_id, schema_version FROM lake.ducklake_snapshot
+               ORDER BY snapshot_id DESC LIMIT 1) s
+         WHERE t.table_name = 't' AND t.end_snapshot IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let inlined = format!("ducklake_inlined_data_{table_id}_{version}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE lake.{inlined} (
+             row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, id BIGINT, name BYTEA);
+         INSERT INTO lake.ducklake_inlined_data_tables (table_id, table_name, schema_version)
+             VALUES ({table_id}, '{inlined}', {version});
+         INSERT INTO lake.{inlined} VALUES (4, {snapshot}, NULL, 5, convert_to('e', 'UTF8'));"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let opened = table(&pool).await;
+    let lake = opened.downcast_ref::<DuckLakeTable>().unwrap();
+    assert_eq!(lake.files().unwrap().len(), 1, "the row is inlined");
+    assert!(lake.holds_inlined_rows().unwrap());
+    let refused = lake
+        .live_rows_of(&ctx.state(), seeded.data_file_id, 4, 1 << 20)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused
+            .contains("reading rows by position from a table with inlined rows is not supported"),
+        "{refused}"
+    );
+}

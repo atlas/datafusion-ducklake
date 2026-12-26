@@ -3985,7 +3985,12 @@ impl DuckLakeTable {
 
     /// Whether the table holds inlined rows at its snapshot: rows kept in the
     /// catalog rather than in any data file, which [`Self::live_rows_of`] and
-    /// [`Self::matching_rows`] refuse. It reads at most one row, of no column.
+    /// [`Self::matching_rows`] refuse. It reads the row ids of the visible
+    /// inlined rows, none of their columns: one row from a provider that pages
+    /// the catalog, as the built-in SQLite and PostgreSQL ones do, and every
+    /// visible row from one that does not
+    /// ([`MetadataProvider::read_inlined_rows_page`](crate::metadata_provider::MetadataProvider::read_inlined_rows_page)'s
+    /// default).
     #[cfg(feature = "write")]
     pub fn holds_inlined_rows(&self) -> DataFusionResult<bool> {
         // One row of no column, which the built-in providers ask the catalog for

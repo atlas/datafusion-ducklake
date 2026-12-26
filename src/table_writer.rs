@@ -4277,6 +4277,114 @@ impl DuckLakeWriteTransaction<'_> {
             .await
     }
 
+    /// Stages `rows` of `table`, live rows read at its snapshot
+    /// ([`DuckLakeTable::live_rows_of`](crate::DuckLakeTable::live_rows_of)),
+    /// written anew in Parquet files that embed each row's row id, `row_ids` in
+    /// the order of the rows, as an `UPDATE` writes its new row versions: each
+    /// row keeps its row lineage, so the table's changes and every reader see
+    /// the same row, its values changed. `positional_deletes` remove the
+    /// versions they replace. The rows are in the table's data columns, which
+    /// the commit refuses as changed if they are not the table's then.
+    ///
+    /// The transaction takes ownership of the delete files, as
+    /// [`Self::stage_write_with_deletes`] does, and of the files it writes.
+    pub async fn stage_rewritten_rows(
+        &mut self,
+        table: &crate::DuckLakeTable,
+        schema_name: &str,
+        table_name: &str,
+        rows: &[RecordBatch],
+        row_ids: &[i64],
+        positional_deletes: &[DeleteFileEntry],
+    ) -> Result<()> {
+        let delete_paths = self.delete_paths(schema_name, table_name, positional_deletes)?;
+        let written: usize = rows.iter().map(RecordBatch::num_rows).sum();
+        if written != row_ids.len() {
+            self.unstaged.extend(delete_paths);
+            return Err(crate::DuckLakeError::InvalidConfig(format!(
+                "{written} rewritten rows with {} row ids",
+                row_ids.len()
+            )));
+        }
+        let physical = table.data_schema();
+        let files = if written == 0 {
+            Vec::new()
+        } else {
+            match self
+                .write_with_row_ids(table, schema_name, table_name, rows, row_ids)
+                .await
+            {
+                Ok(files) => files,
+                Err(error) => {
+                    self.unstaged.extend(delete_paths);
+                    return Err(error);
+                },
+            }
+        };
+        let data = match files.is_empty() {
+            true => StagedTableData::None,
+            false => StagedTableData::Files(files),
+        };
+        self.stage_row_mutation(
+            schema_name,
+            table_name,
+            table.table_id(),
+            table.column_ids(),
+            physical.as_ref(),
+            table.snapshot(),
+            data,
+            None,
+            Vec::new(),
+            positional_deletes.to_vec(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// `rows` with their `row_ids`, written to files that embed them and uploaded
+    /// without committing them; the files are removed when writing fails.
+    async fn write_with_row_ids(
+        &self,
+        table: &crate::DuckLakeTable,
+        schema_name: &str,
+        table_name: &str,
+        rows: &[RecordBatch],
+        row_ids: &[i64],
+    ) -> Result<Vec<DataFileInfo>> {
+        let physical = table.data_schema();
+        let with_ids = crate::table::rewrite_output_schema(&physical);
+        let mut session = self
+            .writer_for(schema_name, table_name)
+            .begin_write_with_embedded_rowid(
+                schema_name,
+                table_name,
+                physical.as_ref(),
+                WriteMode::Append,
+            )?
+            .with_base_snapshot_id(table.snapshot());
+        let mut offset = 0;
+        for batch in rows.iter().filter(|batch| batch.num_rows() > 0) {
+            let ids = &row_ids[offset..offset + batch.num_rows()];
+            offset += batch.num_rows();
+            let mut columns = batch.columns().to_vec();
+            columns.push(Arc::new(arrow::array::Int64Array::from(ids.to_vec())));
+            let written = match RecordBatch::try_new(Arc::clone(&with_ids), columns) {
+                Ok(batch) => session.write_batch_async(&batch).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = written {
+                if let Err(cleanup) = session.abort().await {
+                    tracing::warn!(%cleanup, "failed to remove the files of a failed rewrite");
+                }
+                return Err(error);
+            }
+        }
+        session.finish_files().await
+    }
+
     /// The object paths of `positional_deletes`' delete files.
     fn delete_paths(
         &self,

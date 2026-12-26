@@ -3995,13 +3995,20 @@ impl DuckLakeTable {
     }
 
     /// The live rows of data file `data_file_id`, in the order of their
-    /// positions, as [`Self::matching_rows`] returns a file's, read until they
-    /// reach `max_rows` rows or an estimate of `max_bytes` of decoded rows, as
-    /// [`Self::matching_rows_within`] counts them: the batch that reaches either
-    /// is the last read. A rewrite that removes the rows it read and writes them
-    /// again reads the file's next rows by calling this again once it has
-    /// committed. `None` where the table holds no such live file at its
-    /// snapshot; a file whose live rows are all removed answers no rows.
+    /// positions, as [`Self::matching_rows`] returns a file's, each with its
+    /// row id, read until they reach `max_rows` rows or an estimate of
+    /// `max_bytes` of what the read holds: the rows decoded and the copy that
+    /// joins them, their positions and row ids, and the file's deleted
+    /// positions, as [`Self::matching_rows_within`] counts them. The batch
+    /// that reaches either bound is the last read, and the first is always
+    /// read, so a step that rewrites the rows it read makes progress. The read
+    /// decodes only the rows no delete masks, so a rewrite that removes the
+    /// rows it read and writes them again
+    /// ([`DuckLakeWriteTransaction::stage_rewritten_rows`](crate::DuckLakeWriteTransaction::stage_rewritten_rows))
+    /// reads the file's next rows by calling this again once it has committed,
+    /// never the ones before. `None` where the table holds no such live file at
+    /// its snapshot; a file whose live rows are all removed answers no rows.
+    /// Zero bounds are refused, as reading nothing makes no progress.
     ///
     /// A table holding inlined rows is refused, as [`Self::matching_rows`]
     /// refuses it.
@@ -4013,6 +4020,15 @@ impl DuckLakeTable {
         max_rows: usize,
         max_bytes: usize,
     ) -> DataFusionResult<Option<LiveRows>> {
+        const POSITION: usize = std::mem::size_of::<i64>();
+        // A hashed entry's cost, as a multiple of its size: its table's slack.
+        const HASHED: usize = 2;
+        if max_rows == 0 || max_bytes == 0 {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "a bounded read of a file's live rows needs bounds above zero".to_string(),
+            )
+            .into());
+        }
         if self.holds_inlined_rows()? {
             return Err(crate::DuckLakeError::Unsupported(format!(
                 "reading rows by position from a table with inlined rows is not supported; \
@@ -4029,19 +4045,46 @@ impl DuckLakeTable {
             return Ok(None);
         };
         let inlined_deletes = self.inlined_deletes_by_file()?;
+        let inlined = inlined_deletes.get(&file.data_file_id);
+        // Only the rows no delete masks are decoded: the pages of those a rewrite's
+        // earlier steps removed are skipped.
+        let selection = {
+            let mut masked: HashSet<i64> = match &file.delete_file {
+                Some(delete_file) => self
+                    .read_delete_file_entries(state, delete_file)
+                    .await?
+                    .into_keys()
+                    .collect(),
+                None => HashSet::new(),
+            };
+            masked.extend(inlined.into_iter().flatten());
+            let rows = self.file_row_count(state, &file.file).await?;
+            unmasked_selection(masked, rows)
+        };
         let out_schema = rewrite_output_schema(&self.physical_schema);
         let scan = self
-            .build_update_scan_filtered(state, &file, inlined_deletes.get(&file.data_file_id), None)
+            .build_update_scan_selecting(state, &file, false, inlined, None, Some(selection))
             .await?;
         let rows_per_batch = self
             .file_batch_rows(state, &file, MATCHED_BATCH_BYTES)
             .await?
-            .min(max_rows.max(1));
+            .min(max_rows);
         let context = with_batch_size(state, rows_per_batch);
+        // The deletes the file masks, held by the scan and returned with the rows.
+        let masks = scan
+            .existing_parquet_deletes
+            .capacity()
+            .saturating_mul(HASHED * std::mem::size_of::<(i64, Option<i64>)>())
+            .saturating_add(
+                scan.existing_parquet_deletes
+                    .len()
+                    .saturating_mul(HASHED * POSITION),
+            );
         let mut seen = HashSet::new();
-        let mut held = 0_usize;
+        let mut decoded = 0_usize;
         let mut rows = Vec::new();
         let mut positions = Vec::new();
+        let mut row_ids = Vec::new();
         let mut more = false;
         let partitions = scan
             .scan
@@ -4051,7 +4094,12 @@ impl DuckLakeTable {
         'read: for partition in 0..partitions {
             let mut batches = scan.scan.execute(partition, Arc::clone(&context))?;
             while let Some(batch) = futures::StreamExt::next(&mut batches).await {
-                if positions.len() >= max_rows || held >= max_bytes {
+                // The rows, their copy joined into one batch, and their positions and
+                // row ids.
+                let holding = masks
+                    .saturating_add(decoded.saturating_mul(2))
+                    .saturating_add((positions.capacity() + row_ids.capacity()) * POSITION);
+                if !positions.is_empty() && (positions.len() >= max_rows || holding >= max_bytes) {
                     more = true;
                     break 'read;
                 }
@@ -4066,13 +4114,22 @@ impl DuckLakeTable {
                 else {
                     continue;
                 };
-                let columns = rewritten.batch.columns()[..self.physical_schema.fields().len()]
+                let physical = self.physical_schema.fields().len();
+                let ids = rewritten.batch.column(physical);
+                let ids = ids
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("a rewritten row's rowid is not Int64".into())
+                    })?;
+                row_ids.extend(ids.values().iter().copied());
+                let columns = rewritten.batch.columns()[..physical]
                     .iter()
                     .cloned()
                     .map(compact)
                     .collect::<DataFusionResult<Vec<_>>>()?;
                 let batch = RecordBatch::try_new(self.physical_schema.clone(), columns)?;
-                held = held.saturating_add(held_bytes(&batch, &mut seen));
+                decoded = decoded.saturating_add(held_bytes(&batch, &mut seen));
                 rows.push(batch);
                 positions.extend(rewritten.positions);
             }
@@ -4091,6 +4148,7 @@ impl DuckLakeTable {
                 rows,
                 positions,
             },
+            row_ids,
             more,
         }))
     }
@@ -7362,12 +7420,43 @@ pub struct MatchedRows {
     pub positions: Vec<i64>,
 }
 
+/// The rows of a file of `rows` rows that `masked` positions leave, as runs
+/// of rows selected between the masked ones.
+#[cfg(feature = "write")]
+fn unmasked_selection(
+    masked: HashSet<i64>,
+    rows: i64,
+) -> datafusion::parquet::arrow::arrow_reader::RowSelection {
+    use datafusion::parquet::arrow::arrow_reader::RowSelector;
+    let mut sorted: Vec<i64> = masked
+        .into_iter()
+        .filter(|position| (0..rows).contains(position))
+        .collect();
+    sorted.sort_unstable();
+    let mut selectors = Vec::with_capacity(sorted.len() * 2 + 1);
+    let mut at = 0_i64;
+    for position in sorted {
+        if position > at {
+            selectors.push(RowSelector::select((position - at) as usize));
+        }
+        selectors.push(RowSelector::skip(1));
+        at = position + 1;
+    }
+    if rows > at {
+        selectors.push(RowSelector::select((rows - at) as usize));
+    }
+    selectors.into()
+}
+
 /// What [`DuckLakeTable::live_rows_of`] read of one data file.
 #[cfg(feature = "write")]
 #[derive(Debug, Clone)]
 pub struct LiveRows {
     /// The rows read, with what a delete file superseding the file's own needs.
     pub rows: MatchedRows,
+    /// Each row's row id, in the order of the rows: what a rewrite writes them
+    /// again with, so each keeps its lineage.
+    pub row_ids: Vec<i64>,
     /// Whether the file may hold live rows after the last one read.
     pub more: bool,
 }

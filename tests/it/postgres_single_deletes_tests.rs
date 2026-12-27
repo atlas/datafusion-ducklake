@@ -657,12 +657,21 @@ async fn a_bounded_wait_for_a_table_lock_is_ended_by_the_server() {
     let (pool, container) = database().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     // The locks' own pool, of two connections, so what waits on it is counted beside it.
-    let small = LakePool::connect(
+    let small = LakePool::connect_for_locks(
         &format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres"),
         2,
     )
     .await
     .unwrap();
+    // Each connection asks the server to notice a peer that went away.
+    let probes: (String, String, String) = sqlx::query_as(
+        "SELECT current_setting('tcp_keepalives_idle'), \
+         current_setting('tcp_keepalives_interval'), current_setting('tcp_keepalives_count')",
+    )
+    .fetch_one(&small)
+    .await
+    .unwrap();
+    assert_eq!(probes, ("15".into(), "5".into(), "3".into()));
     let lake = LakePool::in_schema(small, LAKE);
     let bound = std::time::Duration::from_secs(2);
     let moment = std::time::Duration::from_millis(200);

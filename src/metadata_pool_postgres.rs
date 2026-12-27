@@ -61,6 +61,37 @@ impl LakePool {
         )
     }
 
+    /// [`LakePool::connect`] for a pool whose connections hold tables' locks
+    /// ([`LakePool::lock_tables`]). A connection that holds one is idle for as long as its
+    /// writer works, so a machine that dies without closing it would leave the lock held until
+    /// PostgreSQL's operating system gave the connection up, hours later. Each asks the server
+    /// to probe it once it has been silent for 15 seconds, and to drop it after three probes
+    /// five seconds apart, which ends its transaction and its locks: about half a minute.
+    pub async fn connect_for_locks(url: &str, max_connections: u32) -> crate::Result<PgPool> {
+        let url = url.to_string();
+        Ok(
+            crate::metadata_provider::connect_on_catalog_runtime(async move {
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(max_connections)
+                    .after_connect(|connection, _| {
+                        Box::pin(async move {
+                            sqlx::query(
+                                "SELECT set_config('tcp_keepalives_idle', '15', false), \
+                                 set_config('tcp_keepalives_interval', '5', false), \
+                                 set_config('tcp_keepalives_count', '3', false)",
+                            )
+                            .execute(connection)
+                            .await?;
+                            Ok(())
+                        })
+                    })
+                    .connect(&url)
+                    .await
+            })
+            .await?,
+        )
+    }
+
     /// The pool, shared with every other lake on it.
     pub fn pool(&self) -> &PgPool {
         &self.pool
@@ -150,6 +181,9 @@ impl LakePool {
     /// or not the caller still waits. A caller that stops waiting for a
     /// connection takes none, and one that stops while it waits for a key asks for
     /// no further key.
+    ///
+    /// PostgreSQL grants a lock in the order it was asked for, and a caller that asks
+    /// again after a refused wait goes to the end of that line.
     pub async fn lock_tables_within<I>(
         &self,
         tables: I,
@@ -280,7 +314,10 @@ impl TableLock {
     pub fn waited_out(error: &sqlx::Error) -> bool {
         match error {
             sqlx::Error::PoolTimedOut => true,
-            sqlx::Error::Database(error) => error.code().as_deref() == Some("55P03"),
+            // The wait for a lock, and the query before it, which its time also bounds.
+            sqlx::Error::Database(error) => {
+                matches!(error.code().as_deref(), Some("55P03" | "57014"))
+            },
             _ => false,
         }
     }

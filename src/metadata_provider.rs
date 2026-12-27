@@ -1375,7 +1375,9 @@ pub(crate) fn build_inlined_batch(
     let arrays = (0..columns.len())
         .map(|index| ScalarValue::iter_to_array(rows.iter().map(|row| row[index].clone())))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(RecordBatch::try_new(schema, arrays)?)
+    // The row count holds the rows of a read of no column.
+    let options = arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows.len()));
+    Ok(RecordBatch::try_new_with_options(schema, arrays, &options)?)
 }
 
 /// Whether a `changes_made` token of `kind` names a schema, view or macro by

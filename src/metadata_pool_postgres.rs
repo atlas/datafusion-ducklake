@@ -159,7 +159,8 @@ impl LakePool {
         I: IntoIterator,
         I::Item: AsRef<str>,
     {
-        self.locked(tables, Some(Instant::now() + wait)).await
+        // A wait past what the clock can tell is no bound.
+        self.locked(tables, Instant::now().checked_add(wait)).await
     }
 
     async fn locked<I>(&self, tables: I, until: Option<Instant>) -> Result<TableLock, sqlx::Error>
@@ -189,6 +190,9 @@ impl LakePool {
                 _ = &mut gone => return Err(sqlx::Error::PoolTimedOut),
                 connected = connected => connected?,
             };
+            if let Some(until) = until {
+                bound(&mut transaction, "statement_timeout", until).await?;
+            }
             let mut keys: Vec<(i32, i32)> =
                 sqlx::query_as("SELECT hashtext($1), hashtext(name) FROM unnest($2::text[]) name")
                     .bind(&schema)
@@ -197,6 +201,12 @@ impl LakePool {
                     .await?;
             keys.sort_unstable();
             keys.dedup();
+            if until.is_some() {
+                // From here `lock_timeout` ends a wait, which says that it was one.
+                sqlx::query("SET LOCAL statement_timeout TO DEFAULT")
+                    .execute(&mut *transaction)
+                    .await?;
+            }
             for (schema_key, table_key) in &keys {
                 // Never cancelled part way: a statement dropped while it waits
                 // keeps its connection waiting all the same.
@@ -204,15 +214,7 @@ impl LakePool {
                     return Err(sqlx::Error::PoolTimedOut);
                 }
                 if let Some(until) = until {
-                    // Zero would be no limit.
-                    let left = until
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .clamp(1, i32::MAX as u128);
-                    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-                        .bind(left.to_string())
-                        .execute(&mut *transaction)
-                        .await?;
+                    bound(&mut transaction, "lock_timeout", until).await?;
                 }
                 sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
                     .bind(schema_key)
@@ -241,6 +243,25 @@ impl LakePool {
     }
 }
 
+/// Holds the statements of `transaction` after this one to `limit`, a timeout setting, for the
+/// time left before `until`: a millisecond at least, since zero would be no limit.
+async fn bound(
+    transaction: &mut Transaction<'static, Postgres>,
+    limit: &str,
+    until: Instant,
+) -> Result<(), sqlx::Error> {
+    let left = until
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .clamp(1, i32::MAX as u128);
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(limit)
+        .bind(left.to_string())
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 /// Tables' write locks, held until they are dropped or released.
 ///
 /// They are transaction-scoped advisory locks on a connection of their own, so
@@ -254,6 +275,16 @@ pub struct TableLock {
 }
 
 impl TableLock {
+    /// Whether `error`, from [`LakePool::lock_tables_within`], only says that a
+    /// connection or the locks were not had in time, so asking again may succeed.
+    pub fn waited_out(error: &sqlx::Error) -> bool {
+        match error {
+            sqlx::Error::PoolTimedOut => true,
+            sqlx::Error::Database(error) => error.code().as_deref() == Some("55P03"),
+            _ => false,
+        }
+    }
+
     /// The advisory lock keys held, `(hashtext(schema), hashtext(table))`, in
     /// the order they were taken: ascending, each once.
     pub fn keys(&self) -> &[(i32, i32)] {

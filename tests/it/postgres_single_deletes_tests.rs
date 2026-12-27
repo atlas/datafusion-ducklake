@@ -22,8 +22,8 @@ use datafusion_ducklake::metadata_writer::{
 };
 use datafusion_ducklake::{
     DuckLakeCatalog, DuckLakeError, DuckLakeTable, DuckLakeTableWriter, LakePool,
-    PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, RowsWithin, TableWriteOptions,
-    register_ducklake_functions,
+    PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, RowsWithin, TableLock,
+    TableWriteOptions, register_ducklake_functions,
 };
 
 const LAKE: &str = "lake";
@@ -684,6 +684,7 @@ async fn a_bounded_wait_for_a_table_lock_is_ended_by_the_server() {
         "{refused:?}"
     );
     assert!(started.elapsed() < 2 * bound, "{:?}", started.elapsed());
+    assert!(TableLock::waited_out(&refused));
     lake.lock_tables_within(["main.s"], bound)
         .await
         .expect("a refused caller holds no key it had")
@@ -715,6 +716,7 @@ async fn a_bounded_wait_for_a_table_lock_is_ended_by_the_server() {
         matches!(unconnected, sqlx::Error::PoolTimedOut),
         "{unconnected:?}"
     );
+    assert!(TableLock::waited_out(&unconnected));
     // The server ends both requests though the table is held on, and the pool is free.
     tokio::time::sleep(bound).await;
     assert_eq!(waiting_locks(&pool).await, 0);
@@ -722,6 +724,13 @@ async fn a_bounded_wait_for_a_table_lock_is_ended_by_the_server() {
     other.release().await.unwrap();
     held.release().await.unwrap();
     lake.lock_tables_within(["main.t"], bound)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    // A wait longer than the clock can count is one without a bound, not a panic.
+    lake.lock_tables_within(["main.t"], std::time::Duration::MAX)
         .await
         .unwrap()
         .release()

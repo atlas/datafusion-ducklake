@@ -66,7 +66,10 @@ impl LakePool {
     /// writer works, so a machine that dies without closing it would leave the lock held until
     /// PostgreSQL's operating system gave the connection up, hours later. Each asks the server
     /// to probe it once it has been silent for 15 seconds, and to drop it after three probes
-    /// five seconds apart, which ends its transaction and its locks: about half a minute.
+    /// five seconds apart, which ends its transaction and its locks: about half a minute. A
+    /// machine that dies just before its lock is granted is sent the answer again and again
+    /// instead, and is not probed meanwhile, so a server that can (PostgreSQL 12+) also drops a
+    /// connection whose answer went unacknowledged for 30 seconds.
     pub async fn connect_for_locks(url: &str, max_connections: u32) -> crate::Result<PgPool> {
         let url = url.to_string();
         Ok(
@@ -76,9 +79,12 @@ impl LakePool {
                     .after_connect(|connection, _| {
                         Box::pin(async move {
                             sqlx::query(
-                                "SELECT set_config('tcp_keepalives_idle', '15', false), \
-                                 set_config('tcp_keepalives_interval', '5', false), \
-                                 set_config('tcp_keepalives_count', '3', false)",
+                                "SELECT set_config(name, value, false) \
+                                 FROM (VALUES ('tcp_keepalives_idle', '15'), \
+                                     ('tcp_keepalives_interval', '5'), \
+                                     ('tcp_keepalives_count', '3'), \
+                                     ('tcp_user_timeout', '30000')) AS wanted (name, value) \
+                                 WHERE name IN (SELECT name FROM pg_catalog.pg_settings)",
                             )
                             .execute(connection)
                             .await?;

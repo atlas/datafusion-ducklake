@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `LakePool::connect_for_locks`: a pool for tables' locks whose connections have the server drop
-  them, and their locks, about 30 seconds after their machine died (TCP keepalives).
+  them, and their locks, about 30 seconds after their machine died (TCP keepalives and
+  `tcp_user_timeout`).
 - `LakePool::lock_tables_within`: `lock_tables` with a bound on the whole wait, for a connection and
   for the locks. PostgreSQL ends it (`lock_timeout`, set to the time left before each key), so a
   caller that stops waiting leaves no connection waiting past it, and one that stops before it has a

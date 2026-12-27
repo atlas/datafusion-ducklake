@@ -11,8 +11,8 @@ use datafusion::prelude::*;
 use object_store::local::LocalFileSystem;
 use sqlx::postgres::PgPool;
 use tempfile::TempDir;
-use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 
 use datafusion::catalog::CatalogProvider;
@@ -651,6 +651,37 @@ async fn waiting_locks(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
+/// A lock pool's connections ask the server to notice a peer that went away, also while an answer
+/// to it is unacknowledged where the server can.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_lock_pools_connections_ask_the_server_to_notice_a_dead_peer() {
+    for (tag, unacknowledged) in [("11-alpine", None), ("16-alpine", Some("30000"))] {
+        let container = Postgres::default().with_tag(tag).start().await.unwrap();
+        let port = container.get_host_port_ipv4(5432).await.unwrap();
+        let pool = LakePool::connect_for_locks(
+            &format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres"),
+            1,
+        )
+        .await
+        .unwrap();
+        let asked: (String, String, String, Option<String>) = sqlx::query_as(
+            "SELECT current_setting('tcp_keepalives_idle'), \
+             current_setting('tcp_keepalives_interval'), \
+             current_setting('tcp_keepalives_count'), current_setting('tcp_user_timeout', true)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let unacknowledged = unacknowledged.map(str::to_owned);
+        assert_eq!(
+            asked,
+            ("15".into(), "5".into(), "3".into(), unacknowledged),
+            "{tag}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn a_bounded_wait_for_a_table_lock_is_ended_by_the_server() {
@@ -663,15 +694,6 @@ async fn a_bounded_wait_for_a_table_lock_is_ended_by_the_server() {
     )
     .await
     .unwrap();
-    // Each connection asks the server to notice a peer that went away.
-    let probes: (String, String, String) = sqlx::query_as(
-        "SELECT current_setting('tcp_keepalives_idle'), \
-         current_setting('tcp_keepalives_interval'), current_setting('tcp_keepalives_count')",
-    )
-    .fetch_one(&small)
-    .await
-    .unwrap();
-    assert_eq!(probes, ("15".into(), "5".into(), "3".into()));
     let lake = LakePool::in_schema(small, LAKE);
     let bound = std::time::Duration::from_secs(2);
     let moment = std::time::Duration::from_millis(200);

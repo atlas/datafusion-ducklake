@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `LakePool::lock_tables_within`: `lock_tables` with a bound on the whole wait, for a connection and
+  for the locks. PostgreSQL ends it (`lock_timeout`, set to the time left before each key), so a
+  caller that stops waiting leaves no connection waiting past it, and one that stops before it has a
+  connection takes none.
 - `DuckLakeTable::matching_rows_within` and `RowsWithin`: `matching_rows` that stops once an
   estimate of the bytes it holds passes a budget. It reads one batch at a time, one partition after
   another, each file in batches of about `MATCHED_BATCH_BYTES` (8 MiB) by its widest row, and

@@ -11,8 +11,8 @@ use datafusion::prelude::*;
 use object_store::local::LocalFileSystem;
 use sqlx::postgres::PgPool;
 use tempfile::TempDir;
-use testcontainers::ContainerAsync;
 use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 
 use datafusion::catalog::CatalogProvider;
@@ -23,7 +23,7 @@ use datafusion_ducklake::metadata_writer::{
 use datafusion_ducklake::{
     DuckLakeCatalog, DuckLakeError, DuckLakeTable, DuckLakeTableWriter, LakePool,
     PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, RewrittenFile, RowsWithin,
-    TableWriteOptions, register_ducklake_functions,
+    TableLock, TableWriteOptions, register_ducklake_functions,
 };
 
 const LAKE: &str = "lake";
@@ -641,6 +641,132 @@ async fn a_table_lock_holds_the_tables_other_writers_off() {
     .await
     .expect("the dropped lock is free")
     .unwrap();
+}
+
+/// The advisory lock requests `pool`'s database holds waiting.
+async fn waiting_locks(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A lock pool's connections ask the server to notice a peer that went away, also while an answer
+/// to it is unacknowledged where the server can.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_lock_pools_connections_ask_the_server_to_notice_a_dead_peer() {
+    for (tag, unacknowledged) in [("11-alpine", None), ("16-alpine", Some("30000"))] {
+        let container = Postgres::default().with_tag(tag).start().await.unwrap();
+        let port = container.get_host_port_ipv4(5432).await.unwrap();
+        let pool = LakePool::connect_for_locks(
+            &format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres"),
+            1,
+        )
+        .await
+        .unwrap();
+        let asked: (String, String, String, Option<String>) = sqlx::query_as(
+            "SELECT current_setting('tcp_keepalives_idle'), \
+             current_setting('tcp_keepalives_interval'), \
+             current_setting('tcp_keepalives_count'), current_setting('tcp_user_timeout', true)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let unacknowledged = unacknowledged.map(str::to_owned);
+        assert_eq!(
+            asked,
+            ("15".into(), "5".into(), "3".into(), unacknowledged),
+            "{tag}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_bounded_wait_for_a_table_lock_is_ended_by_the_server() {
+    let (pool, container) = database().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    // The locks' own pool, of two connections, so what waits on it is counted beside it.
+    let small = LakePool::connect_for_locks(
+        &format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres"),
+        2,
+    )
+    .await
+    .unwrap();
+    let lake = LakePool::in_schema(small, LAKE);
+    let bound = std::time::Duration::from_secs(2);
+    let moment = std::time::Duration::from_millis(200);
+    let holder = LakePool::in_schema(pool.clone(), LAKE);
+    let held = holder.lock_tables(["main.t"]).await.unwrap();
+
+    // Waited out, it is refused as PostgreSQL refuses it, for all its keys together.
+    let started = std::time::Instant::now();
+    let refused = lake
+        .lock_tables_within(["main.s", "main.t"], bound)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("55P03"),
+        "{refused:?}"
+    );
+    assert!(started.elapsed() < 2 * bound, "{:?}", started.elapsed());
+    assert!(TableLock::waited_out(&refused));
+    lake.lock_tables_within(["main.s"], bound)
+        .await
+        .expect("a refused caller holds no key it had")
+        .release()
+        .await
+        .unwrap();
+
+    // Two callers that gave up leave their requests, which fill the pool.
+    for _ in 0..2 {
+        assert!(
+            tokio::time::timeout(moment, lake.lock_tables_within(["main.t"], bound))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(waiting_locks(&pool).await, 2);
+    // One that gives up before it has a connection takes none and asks for nothing.
+    assert!(
+        tokio::time::timeout(moment, lake.lock_tables_within(["main.t"], 5 * bound))
+            .await
+            .is_err()
+    );
+    // One whose time passes first is told that it had no connection.
+    let unconnected = lake
+        .lock_tables_within(["main.u"], moment)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(unconnected, sqlx::Error::PoolTimedOut),
+        "{unconnected:?}"
+    );
+    assert!(TableLock::waited_out(&unconnected));
+    // The server ends both requests though the table is held on, and the pool is free.
+    tokio::time::sleep(bound).await;
+    assert_eq!(waiting_locks(&pool).await, 0);
+    let other = lake.lock_tables_within(["main.u"], bound).await.unwrap();
+    other.release().await.unwrap();
+    held.release().await.unwrap();
+    lake.lock_tables_within(["main.t"], bound)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    // A wait longer than the clock can count is one without a bound, not a panic.
+    lake.lock_tables_within(["main.t"], std::time::Duration::MAX)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

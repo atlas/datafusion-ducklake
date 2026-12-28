@@ -11,6 +11,9 @@ use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo};
 use sqlx::{Either, Execute, Executor, Postgres, Transaction};
+use std::time::Duration;
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::time::Instant;
 
 /// A connection pool and the schema holding one lake's catalog tables.
 ///
@@ -51,6 +54,43 @@ impl LakePool {
             crate::metadata_provider::connect_on_catalog_runtime(async move {
                 sqlx::postgres::PgPoolOptions::new()
                     .max_connections(max_connections)
+                    .connect(&url)
+                    .await
+            })
+            .await?,
+        )
+    }
+
+    /// [`LakePool::connect`] for a pool whose connections hold tables' locks
+    /// ([`LakePool::lock_tables`]). A connection that holds one is idle for as long as its
+    /// writer works, so a machine that dies without closing it would leave the lock held until
+    /// PostgreSQL's operating system gave the connection up, hours later. Each asks the server
+    /// to probe it once it has been silent for 15 seconds, and to drop it after three probes
+    /// five seconds apart, which ends its transaction and its locks: about half a minute. A
+    /// machine that dies just before its lock is granted is sent the answer again and again
+    /// instead, and is not probed meanwhile, so a server that can (PostgreSQL 12+) also drops a
+    /// connection whose answer went unacknowledged for 30 seconds.
+    pub async fn connect_for_locks(url: &str, max_connections: u32) -> crate::Result<PgPool> {
+        let url = url.to_string();
+        Ok(
+            crate::metadata_provider::connect_on_catalog_runtime(async move {
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(max_connections)
+                    .after_connect(|connection, _| {
+                        Box::pin(async move {
+                            sqlx::query(
+                                "SELECT set_config(name, value, false) \
+                                 FROM (VALUES ('tcp_keepalives_idle', '15'), \
+                                     ('tcp_keepalives_interval', '5'), \
+                                     ('tcp_keepalives_count', '3'), \
+                                     ('tcp_user_timeout', '30000')) AS wanted (name, value) \
+                                 WHERE name IN (SELECT name FROM pg_catalog.pg_settings)",
+                            )
+                            .execute(connection)
+                            .await?;
+                            Ok(())
+                        })
+                    })
                     .connect(&url)
                     .await
             })
@@ -127,9 +167,43 @@ impl LakePool {
     /// collide are one lock, which delays but never breaks them.
     ///
     /// The wait runs on the catalog runtime, like every other use of the pool, so
-    /// a connection it opens never belongs to the caller's runtime. A caller that
-    /// stops waiting leaves it to finish there and release the locks at once.
+    /// a connection it opens never belongs to the caller's runtime. PostgreSQL
+    /// does not withdraw a request for a lock when its caller stops waiting, so a
+    /// caller that does leaves its connection to the request until it is granted;
+    /// [`LakePool::lock_tables_within`] bounds that.
     pub async fn lock_tables<I>(&self, tables: I) -> Result<TableLock, sqlx::Error>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        self.locked(tables, None).await
+    }
+
+    /// [`Self::lock_tables`], waiting at most `wait` for a connection and the locks
+    /// together. Past it, it fails and holds nothing: as
+    /// [`sqlx::Error::PoolTimedOut`] where it had no connection, and otherwise as
+    /// PostgreSQL refuses a statement past its `lock_timeout` (`55P03`), which is
+    /// set to the time left before each key, so the server ends the wait whether
+    /// or not the caller still waits. A caller that stops waiting for a
+    /// connection takes none, and one that stops while it waits for a key asks for
+    /// no further key.
+    ///
+    /// PostgreSQL grants a lock in the order it was asked for, and a caller that asks
+    /// again after a refused wait goes to the end of that line.
+    pub async fn lock_tables_within<I>(
+        &self,
+        tables: I,
+        wait: Duration,
+    ) -> Result<TableLock, sqlx::Error>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        // A wait past what the clock can tell is no bound.
+        self.locked(tables, Instant::now().checked_add(wait)).await
+    }
+
+    async fn locked<I>(&self, tables: I, until: Option<Instant>) -> Result<TableLock, sqlx::Error>
     where
         I: IntoIterator,
         I::Item: AsRef<str>,
@@ -140,8 +214,25 @@ impl LakePool {
             .into_iter()
             .map(|table| table.as_ref().to_string())
             .collect();
+        // Dropped with this future, which tells the task its caller is gone.
+        let (_caller, mut gone) = tokio::sync::oneshot::channel::<()>();
         crate::metadata_provider::connect_on_catalog_runtime(async move {
-            let mut transaction = pool.begin().await?;
+            let connected = async {
+                match until {
+                    Some(until) => tokio::time::timeout_at(until, pool.begin())
+                        .await
+                        .unwrap_or(Err(sqlx::Error::PoolTimedOut)),
+                    None => pool.begin().await,
+                }
+            };
+            let mut transaction = tokio::select! {
+                biased;
+                _ = &mut gone => return Err(sqlx::Error::PoolTimedOut),
+                connected = connected => connected?,
+            };
+            if let Some(until) = until {
+                bound(&mut transaction, "statement_timeout", until).await?;
+            }
             let mut keys: Vec<(i32, i32)> =
                 sqlx::query_as("SELECT hashtext($1), hashtext(name) FROM unnest($2::text[]) name")
                     .bind(&schema)
@@ -150,7 +241,21 @@ impl LakePool {
                     .await?;
             keys.sort_unstable();
             keys.dedup();
+            if until.is_some() {
+                // From here `lock_timeout` ends a wait, which says that it was one.
+                sqlx::query("SET LOCAL statement_timeout TO DEFAULT")
+                    .execute(&mut *transaction)
+                    .await?;
+            }
             for (schema_key, table_key) in &keys {
+                // Never cancelled part way: a statement dropped while it waits
+                // keeps its connection waiting all the same.
+                if !matches!(gone.try_recv(), Err(TryRecvError::Empty)) {
+                    return Err(sqlx::Error::PoolTimedOut);
+                }
+                if let Some(until) = until {
+                    bound(&mut transaction, "lock_timeout", until).await?;
+                }
                 sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
                     .bind(schema_key)
                     .bind(table_key)
@@ -178,6 +283,25 @@ impl LakePool {
     }
 }
 
+/// Holds the statements of `transaction` after this one to `limit`, a timeout setting, for the
+/// time left before `until`: a millisecond at least, since zero would be no limit.
+async fn bound(
+    transaction: &mut Transaction<'static, Postgres>,
+    limit: &str,
+    until: Instant,
+) -> Result<(), sqlx::Error> {
+    let left = until
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .clamp(1, i32::MAX as u128);
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(limit)
+        .bind(left.to_string())
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 /// Tables' write locks, held until they are dropped or released.
 ///
 /// They are transaction-scoped advisory locks on a connection of their own, so
@@ -191,6 +315,19 @@ pub struct TableLock {
 }
 
 impl TableLock {
+    /// Whether `error`, from [`LakePool::lock_tables_within`], only says that a
+    /// connection or the locks were not had in time, so asking again may succeed.
+    pub fn waited_out(error: &sqlx::Error) -> bool {
+        match error {
+            sqlx::Error::PoolTimedOut => true,
+            // The wait for a lock, and the query before it, which its time also bounds.
+            sqlx::Error::Database(error) => {
+                matches!(error.code().as_deref(), Some("55P03" | "57014"))
+            },
+            _ => false,
+        }
+    }
+
     /// The advisory lock keys held, `(hashtext(schema), hashtext(table))`, in
     /// the order they were taken: ascending, each once.
     pub fn keys(&self) -> &[(i32, i32)] {

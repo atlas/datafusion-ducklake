@@ -739,6 +739,8 @@ pub(crate) async fn restores_across_flush_and_compaction(make: MakeLake) {
             RewriteOptions {
                 delete_threshold: 0.0,
                 data_file_ids: None,
+                sort: None,
+                target_file_size: None,
             },
         )
         .await

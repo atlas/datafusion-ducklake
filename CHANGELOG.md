@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first; positions; masked deletes at twice their size; the copy joining a file's batches). Past
   the budget it answers `RowsWithin::TooLarge` without reading further, so its memory stays within
   a small factor of the budget; otherwise `matching_rows`'s files and the estimate's peak.
+- `PostgresMetadataWriter::with_reserved_retry_snapshots` (opt-in, not DuckLake behaviour): a retried
+  delete-file rewrite holds the catalog lock, so it cannot lose its snapshot id to other commits. (#471)
+- `SortOptions` (`MergeOptions::sort`, `RewriteOptions::sort`): a pool and a batch size for the
+  sort a merge or delete rewrite of a sorted table runs. The sources and their read-ahead still read
+  in the session's pool; only the sort reserves from `pool`, and spills once `pool` refuses it more.
+  Unset, the sort runs in the session's pool as before. The files written are the same either way.
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 - `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,
@@ -103,6 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against the commit's expected base snapshot; the other writers refuse them as `Unsupported`.
   A column added under the name of one the change ends is a new column, of any type, under a
   new column id.
+- `KeyedMutation::delete_keys_and_append`: delete the rows with the given keys and append rows, in
+  one snapshot, as `DELETE` then `INSERT` in one transaction does.
 
 ### Deprecated
 
@@ -111,6 +119,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A compaction commit checks all its source files in two queries, not two per file, and on the
+  PostgreSQL multicatalog layout schedules the files a merge removes in one insert. It holds the
+  catalog's lock while it does both.
+- `ducklake_delete_file` is indexed by `data_file_id` (`idx_ducklake_delete_file_data_file`), except on
+  DuckDB. Single-catalog layout version 6, multicatalog 4 (minimum still 3): run `migrate` on every backend. On PostgreSQL it
+  blocks writes to that table while it indexes; create the index first with
+  `CREATE INDEX CONCURRENTLY` to avoid that.
+- `rewrite_data_files` packs the live rows of the files it rewrites into files up to a target size,
+  as official does, rather than writing one file per rewritten file. Only files of one schema version
+  and one partition are packed together. **Breaking:** `RewriteOptions` has a new field,
+  `target_file_size` (`None`: the table's `target_file_size` option, or 512 MiB; `Some(0)`: one file
+  per rewritten file, as before). (#377)
+- A delete rewrite reads each source file's deletes when it reads the file, and counts them in the
+  session's memory pool, rather than reading them when it plans.
+- **BREAKING** (API): `MergeOptions` and `RewriteOptions` have a new public field, `sort`. A struct
+  literal that names every field needs `sort: None` or `..Default::default()`.
+- **BREAKING** (behaviour): a merge or delete rewrite of a sorted table writes its rows unsorted only
+  when a sort key fails to evaluate. Any other failure of its sort (the memory pool refusing it, the
+  spill disk failing, a source that cannot be read) fails the operation, where it used to write the
+  rows unsorted. A sort key of a type DataFusion's sort cannot order leaves the rows unsorted, as a
+  key DataFusion cannot plan does.
 - **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
   session's memory pool (the runtime's `memory_pool`) as it grows, and give it back as they let
   go: every byte their sort reserves (its threshold, `KeyedMutationOptions::sort_memory_bytes`,
@@ -166,6 +195,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING**: `LakePool::lock_tables` replaces `lock_table`; pass the one table as a list.
 - **BREAKING** for `MetadataWriter` implementors and callers: `commit_multi_table` takes
   `&CommitFences`; pass `&CommitFences::new()`, and refuse fences a writer does not check.
+- `ducklake_table_deletions` reads only the row groups (and, with a page index, the pages) holding
+  a data file's deleted rows when at most 1 row in 8 is deleted.
 
 ### Fixed
 
@@ -174,6 +205,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `list_table_row_changes` and `snapshot_row_changes` instead of refusing them as `Unsupported`,
   which failed `DuckLakeTable::changed_keys` on its tables. On PostgreSQL these run inside an
   open consistent read, whose connection and snapshot they did not use.
+- A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
+  them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
+- PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so
+  a commit queued behind another no longer gets an earlier time than a lower snapshot id.
+- A row group's bloom filters are sized for its distinct values, as DuckDB sizes them, not for a
+  full row group's: writing a few rows no longer holds about 256 KiB per low-cardinality column.
 - A keyed mutation also charges to the session's memory pool what it holds while it matches the
   table: each scan batch it reads, while it is matched; each batch's matching positions (and an
   update's new versions) until they are logged (and written); an update's existing deletions and
@@ -216,6 +253,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encoding if need be. Only a queue with none of its row groups out lets a row group grow past
   the budget. Row groups, encodings and files are unchanged, and nothing changes without a
   budget.
+
+### Fixed
+
+- Concurrent MySQL inlined writes no longer reuse row IDs or miss intervening catalog changes.
+- Fill nested struct defaults in mutations, compaction and full-row reads by rowid. (#460)
 
 ## [0.10.0] - 2026-12-03
 

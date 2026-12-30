@@ -228,7 +228,9 @@ pub use metadata_provider_sqlite::SqliteMetadataProvider;
 
 // Re-export write types (feature-gated)
 #[cfg(feature = "write")]
-pub use compaction::{CheckpointResult, CompactionResult, MergeOptions, RewriteOptions};
+pub use compaction::{
+    CheckpointResult, CompactionResult, MergeOptions, RewriteOptions, SortOptions,
+};
 #[cfg(feature = "write")]
 pub use delete_exec::DuckLakeDeleteExec;
 #[cfg(feature = "write-postgres")]
@@ -244,9 +246,9 @@ pub use metadata_writer::{
     ColumnDef, ColumnStat, CommitFences, CommitIds, CompactionOutputFile, CompactionSourceFile,
     DataFileInfo, DeleteFileEntry, DeleteFileInfo, InlinedFlushDeleteFile, InlinedFlushFile,
     InlinedFlushFileDelete, InlinedFlushTable, InlinedRowRef, MetadataWriter, MultiTableCommit,
-    PromoteLayout, PromotedFile, RowIdStart, SnapshotCommitMetadata, SourceRetirement,
-    StagedTableData, StagedTableWrite, TableTags, TagValue, WriteMode, WriteResult,
-    WriteSetupResult,
+    PromoteLayout, PromotedFile, ReservedCommitSnapshot, RowIdStart, SnapshotCommitMetadata,
+    SourceRetirement, StagedTableData, StagedTableWrite, TableTags, TagValue, WriteMode,
+    WriteResult, WriteSetupResult,
 };
 #[cfg(feature = "write-duckdb")]
 pub use metadata_writer_duckdb::DuckdbMetadataWriter;

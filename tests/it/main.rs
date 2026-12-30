@@ -113,6 +113,7 @@ mod postgres_single_deletes_tests;
 mod postgres_table_tags_tests;
 mod pushdown_row_preservation_tests;
 mod read_columns_by_rowid_tests;
+mod redate_retry_bench;
 mod renamed_columns_tests;
 mod resolve_positions_projection_tests;
 mod restore_bounded_tests;

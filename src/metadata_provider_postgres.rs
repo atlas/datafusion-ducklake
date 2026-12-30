@@ -3319,7 +3319,7 @@ impl MetadataProvider for PostgresMetadataProvider {
             if capabilities.inlined_data_tables {
                 let columns = std::slice::from_ref(column);
                 let tables =
-                    registered_inlined_tables_and_next_file_id_on(&mut *tx, None, table_id).await?;
+                    registered_inlined_tables_and_next_file_id_on(&mut tx, None, table_id).await?;
                 for (wanted, selection, out) in [
                     (
                         inserted,
@@ -3344,7 +3344,7 @@ impl MetadataProvider for PostgresMetadataProvider {
                             break;
                         }
                         if let Some(read) = read_postgres_inlined_table(
-                            &mut *tx,
+                            &mut tx,
                             capabilities.ledger().into(),
                             table_id,
                             table,

@@ -2322,6 +2322,17 @@ impl DuckLakeTable {
         Err(inlined_rows_kept_moving(&self.table_name))
     }
 
+    /// [`MetadataProvider::get_delete_file_versions`] of this table.
+    #[cfg(feature = "write")]
+    pub(crate) fn delete_file_versions(
+        &self,
+        at_least: usize,
+        limit: usize,
+    ) -> crate::Result<Vec<crate::metadata_provider::DeleteFileVersion>> {
+        self.provider
+            .get_delete_file_versions(self.table_id, at_least, limit)
+    }
+
     /// Run `read` against this table with every catalog read it makes seeing
     /// one state of the catalog: against this table bound to a consistent read
     /// of its provider ([`MetadataProvider::begin_consistent_read`]), or against

@@ -1235,6 +1235,11 @@ pub(crate) fn is_transport_error(error: &crate::error::DuckLakeError) -> bool {
 }
 
 impl DuckLakeTableWriter {
+    /// The catalog writer its files are committed through.
+    pub(crate) fn metadata(&self) -> &Arc<dyn MetadataWriter> {
+        &self.metadata
+    }
+
     pub fn new(
         metadata: Arc<dyn MetadataWriter>,
         object_store: Arc<dyn ObjectStore>,

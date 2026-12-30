@@ -112,6 +112,7 @@ mod postgres_single_catalog_write_tests;
 mod postgres_single_deletes_tests;
 mod postgres_table_head_tests;
 mod postgres_table_tags_tests;
+mod postgres_upkeep_tests;
 mod pushdown_row_preservation_tests;
 mod read_columns_by_rowid_tests;
 mod redate_retry_bench;

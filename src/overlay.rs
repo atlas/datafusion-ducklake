@@ -18,14 +18,14 @@
 
 use crate::inlined_filter::{InlinedDataScan, InlinedFilter, InlinedScanRead};
 use crate::metadata_provider::{
-    ColumnTag, ColumnWithTable, DataFileChange, DeleteFileChange, DuckLakeFileColumnStatistics,
-    DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData, DuckLakeInlinedDelete,
-    DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData, DuckLakeInlinedRows,
-    DuckLakeNameMapping, DuckLakeStatistics, DuckLakeTableColumn, DuckLakeTableField,
-    DuckLakeTableFile, DuckLakeTag, FileWithTable, InlinedFileDeleteChange, InlinedRowSelection,
-    InlinedRowsAfter, MetadataProvider, ObjectTag, SchemaMetadata, SnapshotChangeMetadata,
-    SnapshotKept, SnapshotMetadata, TableMetadata, TableWithSchema, TagTarget, ViewMetadata,
-    ViewWithSchema,
+    ColumnTag, ColumnWithTable, DataFileChange, DeleteFileChange, DeleteFileVersion,
+    DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData,
+    DuckLakeInlinedDelete, DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData,
+    DuckLakeInlinedRows, DuckLakeNameMapping, DuckLakeStatistics, DuckLakeTableColumn,
+    DuckLakeTableField, DuckLakeTableFile, DuckLakeTag, FileWithTable, InlinedFileDeleteChange,
+    InlinedRowSelection, InlinedRowsAfter, MetadataProvider, ObjectTag, SchemaMetadata,
+    SnapshotChangeMetadata, SnapshotKept, SnapshotMetadata, TableMetadata, TableWithSchema,
+    TagTarget, ViewMetadata, ViewWithSchema,
 };
 use crate::table::DuckLakeTable;
 use crate::{DuckLakeError, Result};
@@ -488,6 +488,16 @@ impl MetadataProvider for OverlayBaseProvider {
 
     fn get_delete_file_begin_snapshot(&self, delete_file_id: i64) -> Result<Option<i64>> {
         self.inner.get_delete_file_begin_snapshot(delete_file_id)
+    }
+
+    fn get_delete_file_versions(
+        &self,
+        table_id: i64,
+        at_least: usize,
+        limit: usize,
+    ) -> Result<Vec<DeleteFileVersion>> {
+        self.inner
+            .get_delete_file_versions(table_id, at_least, limit)
     }
 
     fn get_inlined_data_for_flush(

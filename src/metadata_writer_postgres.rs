@@ -3306,7 +3306,7 @@ const COMPACTION_RESOLVED_PATH: &str = "CASE
 END";
 
 /// Companion to [`COMPACTION_RESOLVED_PATH`]: true only when the whole chain is relative.
-const COMPACTION_REL_FLAG: &str =
+pub(crate) const COMPACTION_REL_FLAG: &str =
     "(df.path_is_relative AND t.path_is_relative AND s.path_is_relative)";
 
 /// Insert `(id, resolved_path, rel, owned)` rows (as produced by
@@ -4701,7 +4701,7 @@ pub(crate) async fn validate_staged_table(
 /// Resolve a `df`-aliased file row's path relative to the catalog `data_path`
 /// (file -> table -> schema), whichever of the directory paths carry a trailing
 /// slash.
-const FLUSH_RESOLVED_PATH: &str = "CASE
+pub(crate) const FLUSH_RESOLVED_PATH: &str = "CASE
     WHEN NOT df.path_is_relative THEN df.path
     WHEN NOT t.path_is_relative THEN rtrim(t.path, '/') || '/' || ltrim(df.path, '/')
     ELSE rtrim(s.path, '/') || '/' || rtrim(t.path, '/') || '/' || ltrim(df.path, '/')

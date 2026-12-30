@@ -60,7 +60,8 @@ use futures::{StreamExt, TryStreamExt};
 use crate::column_rename::ColumnRenameExec;
 use crate::metadata_provider::DuckLakeTableFile;
 use crate::metadata_writer::{
-    CompactionOutputFile, CompactionSourceFile, RowIdStart, SourceRetirement,
+    CompactionOutputFile, CompactionSourceFile, FoldedDeletes, MetadataWriter, RowIdStart,
+    SourceRetirement,
 };
 use crate::partition::PartitionSpec;
 use crate::row_id::EMBEDDED_SNAPSHOT_ID_COLUMN_NAME;
@@ -211,7 +212,7 @@ pub struct CompactionResult {
 
 impl CompactionResult {
     /// A no-op result: nothing matched the operation's criteria.
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             files_processed: 0,
             files_created: 0,
@@ -227,6 +228,105 @@ impl CompactionResult {
     /// snapshot.
     pub fn did_work(&self) -> bool {
         self.files_processed > 0 || self.inlined_flush_snapshot.is_some()
+    }
+}
+
+/// What a [`StagedCompaction`] commits.
+#[derive(Debug)]
+pub(crate) enum StagedChange {
+    /// Delete files folded, each in the place of several.
+    Deletes(Vec<FoldedDeletes>),
+}
+
+/// A compaction whose files are written and which no snapshot shows yet, from
+/// [`DuckLakeTable::stage_delete_fold`].
+///
+/// Writing the files takes long and committing them does not, so a caller that keeps
+/// writers apart by locks takes the table's between the two. Dropping this leaves the
+/// files as orphans; [`Self::discard`] removes them.
+#[derive(Debug)]
+#[must_use = "a staged compaction does nothing until it is committed"]
+pub struct StagedCompaction {
+    pub(crate) table_writer: DuckLakeTableWriter,
+    metadata: Arc<dyn MetadataWriter>,
+    pub(crate) schema_name: String,
+    pub(crate) table_name: String,
+    table_id: i64,
+    base_snapshot: i64,
+    pub(crate) change: StagedChange,
+    pub(crate) result: CompactionResult,
+}
+
+impl StagedCompaction {
+    /// Nothing yet, of `table`, whose files `table_writer` writes.
+    pub(crate) fn new(
+        table: &DuckLakeTable,
+        table_writer: DuckLakeTableWriter,
+        schema_name: &str,
+    ) -> Self {
+        Self {
+            metadata: Arc::clone(table_writer.metadata()),
+            table_writer,
+            schema_name: schema_name.to_string(),
+            table_name: table.table_name().to_string(),
+            table_id: table.table_id(),
+            base_snapshot: table.base_snapshot(),
+            change: StagedChange::Deletes(Vec::new()),
+            result: CompactionResult::empty(),
+        }
+    }
+
+    /// What committing it does. [`CompactionResult::did_work`] is false when there is
+    /// nothing to commit.
+    #[must_use]
+    pub fn result(&self) -> &CompactionResult {
+        &self.result
+    }
+
+    fn files(&self) -> Vec<(String, bool)> {
+        match &self.change {
+            StagedChange::Deletes(folds) => folds
+                .iter()
+                .map(|fold| &fold.delete.delete)
+                .map(|file| (file.path.clone(), file.path_is_relative))
+                .collect(),
+        }
+    }
+
+    /// Commits it in one snapshot, unless there is nothing to commit. A commit refused
+    /// leaves the table as it was and removes the files written for it.
+    pub async fn commit(self) -> Result<CompactionResult> {
+        if self.result.files_processed == 0 {
+            return Ok(self.result);
+        }
+        let committed = match &self.change {
+            StagedChange::Deletes(folds) => self
+                .metadata
+                .commit_folded_deletes(self.table_id, self.base_snapshot, folds)
+                .map_err(|error| {
+                    (
+                        crate::table_writer::commit_definitely_rolled_back(&error),
+                        error,
+                    )
+                }),
+        };
+        match committed {
+            Ok(_) => Ok(self.result),
+            Err((rolled_back, error)) => {
+                if rolled_back {
+                    self.discard().await;
+                }
+                Err(error)
+            },
+        }
+    }
+
+    /// Removes the files written for it, as far as that succeeds.
+    pub async fn discard(self) {
+        let files = self.files();
+        self.table_writer
+            .remove_unstaged(&self.schema_name, &self.table_name, files)
+            .await;
     }
 }
 
@@ -2342,7 +2442,7 @@ impl crate::DuckLakeCatalog {
     /// as official's `CHECKPOINT` does.
     ///
     /// Phases 2, 5 and 6 are backend-specific and dispatched through
-    /// [`MetadataWriter::maintenance`](crate::metadata_writer::MetadataWriter::maintenance).
+    /// [`MetadataWriter::maintenance`].
     /// A writer without them (the single-catalog PostgreSQL writer) fails with
     /// [`DuckLakeError::Unsupported`] before any phase runs. On a catalog whose
     /// `encrypted` option is `true` the phases that write Parquet (1, 3 and 4)

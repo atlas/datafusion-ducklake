@@ -123,6 +123,8 @@ pub mod compaction;
 #[cfg(feature = "write")]
 pub mod delete_exec;
 #[cfg(feature = "write")]
+pub mod delete_fold;
+#[cfg(feature = "write")]
 pub(crate) mod duckdb_cast;
 #[cfg(feature = "write-postgres")]
 pub mod fork;
@@ -229,10 +231,12 @@ pub use metadata_provider_sqlite::SqliteMetadataProvider;
 // Re-export write types (feature-gated)
 #[cfg(feature = "write")]
 pub use compaction::{
-    CheckpointResult, CompactionResult, MergeOptions, RewriteOptions, SortOptions,
+    CheckpointResult, CompactionResult, MergeOptions, RewriteOptions, SortOptions, StagedCompaction,
 };
 #[cfg(feature = "write")]
 pub use delete_exec::DuckLakeDeleteExec;
+#[cfg(feature = "write")]
+pub use delete_fold::FoldOptions;
 #[cfg(feature = "write-postgres")]
 pub use fork::TableFork;
 #[cfg(feature = "write")]

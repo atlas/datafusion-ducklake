@@ -16,7 +16,8 @@ use testcontainers_modules::postgres::Postgres;
 
 use datafusion_ducklake::metadata_writer::MetadataWriter;
 use datafusion_ducklake::{
-    DuckLakeCatalog, LakePool, PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter,
+    DuckLakeCatalog, DuckLakeError, LakePool, PostgresMetadataProvider,
+    PostgresSingleCatalogMetadataWriter,
 };
 
 async fn database() -> anyhow::Result<(PgPool, ContainerAsync<Postgres>)> {
@@ -143,4 +144,61 @@ async fn a_commit_lock_does_not_block_another_lake() {
     other
         .expect("the same table identity in another lake waited for this lake's lock")
         .unwrap();
+}
+
+/// A lake at an earlier layout version is refused until it is migrated, and migrating it
+/// leaves the other lakes of the database as they are.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn migrating_a_lake_changes_its_own_schema_alone() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    for schema in ["tenant a", "tenant_b"] {
+        lake(&pool, schema, &data).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX \"{schema}\".idx_ducklake_delete_file_data_file;
+             UPDATE \"{schema}\".ducklake_metadata SET value = '3'
+             WHERE key = 'datafusion_ducklake_version'"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let indexed = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT schemaname::text FROM pg_indexes
+             WHERE indexname = 'idx_ducklake_delete_file_data_file'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let open = async |schema| {
+        PostgresSingleCatalogMetadataWriter::from_lake(LakePool::in_schema(pool.clone(), schema))
+            .await
+            .map(drop)
+    };
+    assert!(indexed().await.is_empty());
+    for schema in ["tenant a", "tenant_b"] {
+        let refused = open(schema).await;
+        assert!(
+            matches!(refused, Err(DuckLakeError::MigrationRequired(_))),
+            "{schema}: {refused:?}"
+        );
+    }
+
+    PostgresSingleCatalogMetadataWriter::migrate_lake(&LakePool::in_schema(
+        pool.clone(),
+        "tenant a",
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(indexed().await, ["tenant a"]);
+    open("tenant a").await.unwrap();
+    let refused = open("tenant_b").await;
+    assert!(
+        matches!(refused, Err(DuckLakeError::MigrationRequired(_))),
+        "{refused:?}"
+    );
 }

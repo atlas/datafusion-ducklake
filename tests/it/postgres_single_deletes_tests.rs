@@ -959,7 +959,7 @@ async fn duckdb_reads_our_deletes_and_updates() {
 }
 
 /// Deleting and updating rows writes delete files, which are changes of the table,
-/// listed with the snapshot that wrote each; the catalog finds them by its own index.
+/// listed with the snapshot that wrote each.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 async fn deletes_and_updates_are_listed_as_changes_of_their_table() {

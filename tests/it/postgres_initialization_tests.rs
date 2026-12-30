@@ -1074,35 +1074,16 @@ async fn a_stats_filter_reads_only_its_columns_statistics() {
 async fn a_layout_version_3_store_is_migrated_to_the_delete_file_index() {
     let (_container, url) = start().await;
     let pool = pool(&url).await;
-    // Each layout from versions before the index.
-    for (multicatalog, key, min_key, before, current) in [
+    for (multicatalog, key, min_key) in [
         (
             true,
             "datafusion_ducklake_multicatalog_version",
             "datafusion_ducklake_multicatalog_min_version",
-            "3",
-            "4",
         ),
         (
             false,
             "datafusion_ducklake_version",
             "datafusion_ducklake_min_version",
-            "1",
-            "6",
-        ),
-        (
-            false,
-            "datafusion_ducklake_version",
-            "datafusion_ducklake_min_version",
-            "4",
-            "6",
-        ),
-        (
-            false,
-            "datafusion_ducklake_version",
-            "datafusion_ducklake_min_version",
-            "5",
-            "6",
         ),
     ] {
         reset(&pool).await;
@@ -1125,9 +1106,8 @@ async fn a_layout_version_3_store_is_migrated_to_the_delete_file_index() {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE ducklake_metadata SET value = $2 WHERE key = $1")
+        sqlx::query("UPDATE ducklake_metadata SET value = '3' WHERE key = $1")
             .bind(key)
-            .bind(before)
             .execute(&pool)
             .await
             .unwrap();
@@ -1145,7 +1125,7 @@ async fn a_layout_version_3_store_is_migrated_to_the_delete_file_index() {
             "{key}: {opened:?}"
         );
         assert!(indexed().await, "{key}: migrate creates the index");
-        assert_eq!(stamped(&pool, key).await, [current], "{key}");
+        assert_eq!(stamped(&pool, key).await, ["4"], "{key}");
         assert_eq!(stamped(&pool, min_key).await, ["3"], "{key}");
     }
 }

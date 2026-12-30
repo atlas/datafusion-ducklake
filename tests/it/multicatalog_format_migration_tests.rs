@@ -306,9 +306,6 @@ async fn a_new_store_has_the_ducklake_1_1_shape() {
         "ducklake_macro_parameters",
         "ducklake_file_variant_stats",
     ]);
-    // The overlay tables this crate adds to the single-catalog layout alone.
-    let overlay =
-        ["ducklake_overlay", "ducklake_overlay_delete_file", "ducklake_overlay_inlined_delete"];
     let names = |shape: &Shape| shape.keys().cloned().collect::<BTreeSet<_>>();
     let (multi_tables, single_tables) = (names(&multi_shape), names(&single));
     assert_eq!(
@@ -326,7 +323,6 @@ async fn a_new_store_has_the_ducklake_1_1_shape() {
         .iter()
         .map(|(single, _)| *single)
         .chain(never_in_multicatalog.iter().copied())
-        .chain(overlay)
         .collect();
     assert_eq!(only_single, expected_only_single);
     for (single_table, scoped_table) in scoped {

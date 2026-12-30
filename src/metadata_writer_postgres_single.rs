@@ -304,21 +304,6 @@ const SQL_CREATE_TABLES: &[&str] = &[
     )"#,
 ];
 
-/// Indexes of the catalog tables that record many rows of one table, read by
-/// table: a table's changes (`MetadataProvider::list_table_changes`,
-/// `get_table_head`) are read from each, and without these every read scans the
-/// whole lake's files. Each holds both snapshots, so a read of a table's changes
-/// needs no row of the table itself. `ducklake_table` is read by its key. Part
-/// of the layout from layout version 5, created after the tables they index.
-const SQL_CREATE_TABLE_CHANGE_INDEXES: [&str; 3] = [
-    "CREATE INDEX IF NOT EXISTS idx_ducklake_column_changes
-        ON ducklake_column (table_id, begin_snapshot, end_snapshot)",
-    "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_changes
-        ON ducklake_data_file (table_id, begin_snapshot, end_snapshot)",
-    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_changes
-        ON ducklake_delete_file (table_id, begin_snapshot, end_snapshot)",
-];
-
 /// Every commit that deletes from or compacts a data file, and every flush of
 /// inlined deletions, finds the file's delete files by `data_file_id`;
 /// unindexed, each reads the delete files of every table in the catalog.
@@ -1297,9 +1282,8 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
                 .await?;
         }
     }
-    create_missing(&mut tx, &SQL_CREATE_TABLE_CHANGE_INDEXES).await?;
     // After its table, which the loop above creates.
-    create_missing(&mut tx, &[SQL_CREATE_DELETE_FILE_INDEX]).await?;
+    create_missing(&mut tx, SQL_CREATE_DELETE_FILE_INDEX).await?;
     // A catalog created elsewhere may have `changes_made` NOT NULL, but the
     // row is seeded NULL and filled in at commit.
     let changes_not_null: bool = sqlx::query_scalar(
@@ -1466,30 +1450,30 @@ async fn relation_exists(conn: &mut sqlx::PgConnection, name: &str) -> Result<bo
 /// invalid index, which an interrupted `CREATE INDEX CONCURRENTLY` leaves, is
 /// dropped and built again.
 async fn create_missing_tables(conn: &mut sqlx::PgConnection) -> Result<()> {
-    create_missing(conn, SQL_CREATE_TABLES).await?;
-    create_missing(conn, &crate::overlay_postgres::SQL_CREATE_OVERLAY_TABLES).await
+    for ddl in SQL_CREATE_TABLES {
+        create_missing(conn, ddl).await?;
+    }
+    Ok(())
 }
 
-/// Run each of `ddls`, a `CREATE ... IF NOT EXISTS` statement, whose relation
-/// is missing, and again for an index a failed build left invalid.
-async fn create_missing(conn: &mut sqlx::PgConnection, ddls: &[&'static str]) -> Result<()> {
-    for ddl in ddls {
-        let name = created_name(ddl);
-        let invalid: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_index
-                            WHERE indexrelid = to_regclass($1) AND NOT indisvalid)",
-        )
-        .bind(name)
-        .fetch_one(&mut *conn)
-        .await?;
-        if invalid {
-            sqlx::query(AssertSqlSafe(format!("DROP INDEX {name}")))
-                .execute(&mut *conn)
-                .await?;
-        }
-        if invalid || !relation_exists(conn, name).await? {
-            sqlx::query(*ddl).execute(&mut *conn).await?;
-        }
+/// Run `ddl`, one table or index as in [`create_missing_tables`], if the
+/// catalog lacks what it creates or holds it as an invalid index.
+async fn create_missing(conn: &mut sqlx::PgConnection, ddl: &'static str) -> Result<()> {
+    let name = created_name(ddl);
+    let invalid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_index
+                        WHERE indexrelid = to_regclass($1) AND NOT indisvalid)",
+    )
+    .bind(name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if invalid {
+        sqlx::query(AssertSqlSafe(format!("DROP INDEX {name}")))
+            .execute(&mut *conn)
+            .await?;
+    }
+    if invalid || !relation_exists(conn, name).await? {
+        sqlx::query(ddl).execute(&mut *conn).await?;
     }
     Ok(())
 }

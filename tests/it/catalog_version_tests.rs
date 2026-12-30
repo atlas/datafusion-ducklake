@@ -603,9 +603,6 @@ async fn the_delete_file_index_is_created_by_migrate_and_kept_by_a_rebuild() {
     for found in [created, migrated, rebuilt] {
         assert_eq!(found, ["idx_ducklake_delete_file_data_file"]);
     }
-    assert_eq!(
-        rows(&url, LAYOUT_VERSION_KEY).await,
-        [LAYOUT_VERSION.to_string()]
-    );
+    assert_eq!(rows(&url, LAYOUT_VERSION_KEY).await, ["4"]);
     assert_eq!(rows(&url, MIN_VERSION_KEY).await, ["3"]);
 }

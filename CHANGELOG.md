@@ -66,9 +66,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and delete files (`MatchedRows`), the read half of a keyed write decided row by row.
 - `PostgresSingleCatalogMetadataWriter::data_path` reads a lake's data path as set or not, and a
   commit to a single-catalog PostgreSQL lake needs only row privileges.
-- Overlays on single-catalog PostgreSQL: `OverlayBaseProvider` and `DuckLakeOverlayTable` read a
-  table layered over another at a pinned base snapshot, less the rows it hides. Single-catalog
-  layout version 4 adds the overlay tables; `migrate` creates them.
 - `LakePool` shares one PostgreSQL pool between lakes kept in schemas of their own:
   `PostgresMetadataProvider::from_lake`, `PostgresSingleCatalogMetadataWriter::from_lake` and
   `migrate_lake` reach the lake in the pool's schema, and `initialize_schema` creates the schema.
@@ -80,7 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DuckLakeWriteTransaction` joins successive staging calls for one table into one stage, so a
   table's rows and deletes can be staged a chunk at a time and committed as one snapshot.
 - `MetadataProvider::list_table_changes` lists the snapshots that changed a table with their
-  commit metadata, in one query; single-catalog layout version 5 indexes the catalog rows it reads.
+  commit metadata, in one query.
 - On the PostgreSQL provider: `MetadataProvider::snapshot_kept` and `first_snapshots_missing`
   (which snapshots a catalog keeps, and a window's first run of missing ones),
   `list_table_row_changes` (the kept snapshots that inserted or removed a table's rows, newest or
@@ -121,7 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A compaction commit checks all its source files in two queries, not two per file.
 - `ducklake_delete_file` is indexed by `data_file_id`, except on DuckDB: run `migrate` on every
-  backend (single-catalog layout version 6, multicatalog 4; on PostgreSQL it blocks deletes).
+  backend (layout version 4; on PostgreSQL it blocks deletes).
 - **BREAKING**: `rewrite_data_files` packs live rows into files up to a target size; set the new
   `RewriteOptions::target_file_size` to `Some(0)` for one file per rewritten file, as before. (#377)
 - A delete rewrite reads each source file's deletes when it reads the file, and counts them in the

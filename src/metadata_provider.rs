@@ -3205,7 +3205,8 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     ///
     /// Snapshots that changed only other tables never move it, so it orders one table's
     /// changes without counting the lake's. Rewriting files without changing rows, as
-    /// compaction does, still moves it.
+    /// compaction does, still moves it. It reads the same rows as
+    /// [`Self::list_table_changes`], and is quick with the same indexes.
     fn get_table_head(&self, _table_id: i64, _snapshot_id: i64) -> Result<Option<i64>> {
         Err(DuckLakeError::Unsupported(
             "table heads are not supported by this backend".to_string(),
@@ -3221,6 +3222,10 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     ///
     /// It is one read of the catalog, of the change ledger from the table's creation on
     /// and after `after`, so a caller that noted a snapshot reads only those since.
+    ///
+    /// This crate creates no index for it. In a PostgreSQL catalog of many files, one on
+    /// `(table_id, begin_snapshot, end_snapshot)` of each of `ducklake_column`,
+    /// `ducklake_data_file` and `ducklake_delete_file` keeps it from reading every table's.
     fn list_table_changes(
         &self,
         _table_id: i64,

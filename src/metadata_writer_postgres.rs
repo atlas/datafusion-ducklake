@@ -2562,14 +2562,8 @@ impl PostgresMetadataWriter {
     /// crate does by default. With the lock, a retry draws its snapshot id and
     /// holds the catalog lock while it rewrites the files, so it cannot lose
     /// the id again, however often other catalogs of the store commit. The
-    /// costs:
-    ///
-    /// - Every other commit to this catalog waits for the rewrite, and fails
-    ///   once it has waited [`Self::with_lock_timeout`].
-    /// - The retried snapshot is stamped when it commits, while the commits
-    ///   queued behind it are stamped when their transaction began, so their
-    ///   times can run behind their ids by the length of the rewrite, which
-    ///   misleads time-based lookups (`with_snapshot_at`, expiry by age).
+    /// cost: every other commit to this catalog waits for the rewrite, and
+    /// fails once it has waited [`Self::with_lock_timeout`].
     #[must_use]
     pub fn with_reserved_retry_snapshots(mut self, reserve: bool) -> Self {
         self.reserve_retry_snapshots = reserve;

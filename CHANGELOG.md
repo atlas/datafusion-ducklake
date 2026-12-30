@@ -25,10 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a small factor of the budget; otherwise `matching_rows`'s files and the estimate's peak.
 - `PostgresMetadataWriter::with_reserved_retry_snapshots` (opt-in, not DuckLake behaviour): a retried
   delete-file rewrite holds the catalog lock, so it cannot lose its snapshot id to other commits. (#471)
-- `SortOptions` (`MergeOptions::sort`, `RewriteOptions::sort`): a pool and a batch size for the
-  sort a merge or delete rewrite of a sorted table runs. The sources and their read-ahead still read
-  in the session's pool; only the sort reserves from `pool`, and spills once `pool` refuses it more.
-  Unset, the sort runs in the session's pool as before. The files written are the same either way.
+- `SortOptions` (`MergeOptions::sort`, `RewriteOptions::sort`): the memory pool and batch size of the
+  sort that a merge or delete rewrite of a sorted table runs.
 - Column statistics record `UUID` bounds as canonical DuckDB UUID strings. (#435)
 - `DuckLakeWriteOptions::encode_memory` (and `DuckLakeTableWriter::with_encode_memory`): a write's
   own DataFusion `MemoryPool` that counts what encoding its row groups holds on an encode pool,
@@ -119,25 +117,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A compaction commit checks all its source files in two queries, not two per file, and on the
-  PostgreSQL multicatalog layout schedules the files a merge removes in one insert. It holds the
-  catalog's lock while it does both.
+- A compaction commit checks all its source files in two queries, not two per file.
 - `ducklake_delete_file` is indexed by `data_file_id`, except on DuckDB: run `migrate` on every
   backend (single-catalog layout version 6, multicatalog 4; on PostgreSQL it blocks deletes).
-- `rewrite_data_files` packs the live rows of the files it rewrites into files up to a target size,
-  as official does, rather than writing one file per rewritten file. Only files of one schema version
-  and one partition are packed together. **Breaking:** `RewriteOptions` has a new field,
-  `target_file_size` (`None`: the table's `target_file_size` option, or 512 MiB; `Some(0)`: one file
-  per rewritten file, as before). (#377)
+- **BREAKING**: `rewrite_data_files` packs live rows into files up to a target size; set the new
+  `RewriteOptions::target_file_size` to `Some(0)` for one file per rewritten file, as before. (#377)
 - A delete rewrite reads each source file's deletes when it reads the file, and counts them in the
   session's memory pool, rather than reading them when it plans.
 - **BREAKING** (API): `MergeOptions` and `RewriteOptions` have a new public field, `sort`. A struct
   literal that names every field needs `sort: None` or `..Default::default()`.
-- **BREAKING** (behaviour): a merge or delete rewrite of a sorted table writes its rows unsorted only
-  when a sort key fails to evaluate. Any other failure of its sort (the memory pool refusing it, the
-  spill disk failing, a source that cannot be read) fails the operation, where it used to write the
-  rows unsorted. A sort key of a type DataFusion's sort cannot order leaves the rows unsorted, as a
-  key DataFusion cannot plan does.
+- **BREAKING** (behaviour): a merge or delete rewrite of a sorted table fails when its sort fails,
+  and writes unsorted rows only when a sort key cannot be evaluated or ordered.
 - **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
   session's memory pool (the runtime's `memory_pool`) as it grows, and give it back as they let
   go: every byte their sort reserves (its threshold, `KeyedMutationOptions::sort_memory_bytes`,

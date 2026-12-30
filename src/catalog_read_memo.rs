@@ -18,14 +18,15 @@ use arrow::record_batch::RecordBatch;
 use crate::Result;
 use crate::inlined_filter::{InlinedDataScan, InlinedFilter, InlinedScanRead};
 use crate::metadata_provider::{
-    ColumnTag, ColumnWithTable, ConsistentRead, DataFileChange, DeleteFileChange,
+    ColumnTag, ColumnWithTable, CommitMessages, ConsistentRead, DataFileChange, DeleteFileChange,
     DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData,
     DuckLakeInlinedDelete, DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData,
     DuckLakeInlinedRows, DuckLakeNameMapping, DuckLakeStatistics, DuckLakeTableColumn,
     DuckLakeTableField, DuckLakeTableFile, DuckLakeTag, FILE_METADATA_BATCH_SIZE, FileWithTable,
     InlinedFileDeleteChange, InlinedRowSelection, InlinedRowsAfter, MetadataProvider, ObjectTag,
-    SchemaMetadata, SnapshotChangeMetadata, SnapshotMetadata, TableMetadata, TableWithSchema,
-    TagTarget, ViewMetadata, ViewWithSchema,
+    RowChangeLimit, SchemaMetadata, SnapshotChangeMetadata, SnapshotKept, SnapshotMetadata,
+    SnapshotRowChanges, TableMetadata, TableRowChange, TableWithSchema, TagTarget, ViewMetadata,
+    ViewWithSchema,
 };
 use crate::partition::PartitionSpec;
 use crate::sort::SortSpec;
@@ -850,12 +851,64 @@ impl MetadataProvider for MemoizedMetadataProvider {
         self.reader()?.list_snapshots()
     }
 
+    fn snapshot_kept(&self, snapshot_id: i64) -> Result<SnapshotKept> {
+        self.reader()?.snapshot_kept(snapshot_id)
+    }
+
+    fn first_snapshots_missing(&self, first: i64, through: i64) -> Result<Option<(i64, i64)>> {
+        self.reader()?.first_snapshots_missing(first, through)
+    }
+
     fn list_snapshot_changes(&self) -> Result<Vec<SnapshotChangeMetadata>> {
         self.reader()?.list_snapshot_changes()
     }
 
     fn find_snapshot_by_commit_extra_info(&self, needle: &str) -> Result<Option<i64>> {
         self.reader()?.find_snapshot_by_commit_extra_info(needle)
+    }
+
+    fn find_snapshot_committed_with(
+        &self,
+        extra_info: &str,
+        after: Option<i64>,
+    ) -> Result<Option<i64>> {
+        self.reader()?
+            .find_snapshot_committed_with(extra_info, after)
+    }
+
+    fn get_table_head(&self, table_id: i64, snapshot_id: i64) -> Result<Option<i64>> {
+        self.reader()?.get_table_head(table_id, snapshot_id)
+    }
+
+    fn list_table_changes(
+        &self,
+        table_id: i64,
+        after: Option<i64>,
+    ) -> Result<Vec<SnapshotChangeMetadata>> {
+        self.reader()?.list_table_changes(table_id, after)
+    }
+
+    fn list_table_row_changes(
+        &self,
+        table_id: i64,
+        after: Option<i64>,
+        through: Option<i64>,
+        limit: Option<RowChangeLimit>,
+        messages: CommitMessages<'_>,
+    ) -> Result<Vec<TableRowChange>> {
+        self.reader()?
+            .list_table_row_changes(table_id, after, through, limit, messages)
+    }
+
+    fn snapshot_row_changes(
+        &self,
+        table_id: i64,
+        snapshot_id: i64,
+        column: &DuckLakeTableColumn,
+        limit: u64,
+    ) -> Result<SnapshotRowChanges> {
+        self.reader()?
+            .snapshot_row_changes(table_id, snapshot_id, column, limit)
     }
 
     fn list_schemas(&self, snapshot_id: i64) -> Result<Vec<SchemaMetadata>> {

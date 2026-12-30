@@ -559,6 +559,131 @@ async fn a_postgres_read_sees_one_state() {
     .await;
 }
 
+/// What a table's history answers, at `through` where a read takes a snapshot.
+#[cfg(feature = "write-postgres")]
+fn history(provider: &dyn MetadataProvider, table_id: i64, through: i64) -> Vec<String> {
+    use datafusion_ducklake::metadata_provider::CommitMessages;
+
+    let head = provider.get_current_snapshot().unwrap();
+    let columns = provider.get_table_structure(table_id, head).unwrap();
+    vec![
+        format!("{:?}", provider.get_table_head(table_id, through).unwrap()),
+        format!("{:?}", provider.list_table_changes(table_id, None).unwrap()),
+        format!(
+            "{:?}",
+            provider
+                .list_table_row_changes(table_id, None, None, None, CommitMessages::Any)
+                .unwrap()
+        ),
+        format!("{:?}", provider.snapshot_kept(through).unwrap()),
+        format!(
+            "{:?}",
+            provider.first_snapshots_missing(1, through).unwrap()
+        ),
+        format!(
+            "{:?}",
+            provider
+                .find_snapshot_committed_with("later", None)
+                .unwrap()
+        ),
+        format!(
+            "{:?}",
+            provider
+                .snapshot_row_changes(table_id, head, &columns[0], 1000)
+                .unwrap()
+        ),
+    ]
+}
+
+/// The reads of a table's history answer within a consistent read, a
+/// provider's own and a [`CatalogReadMemo`]'s alike: on the read's connection,
+/// the only one the pool has, and with nothing committed since the read began.
+/// The read goes on after each of them, so none ends its transaction.
+///
+/// [`CatalogReadMemo`]: datafusion_ducklake::CatalogReadMemo
+#[cfg(feature = "write-postgres")]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_postgres_read_of_a_tables_history_sees_one_state() {
+    use datafusion_ducklake::{
+        CatalogReadMemo, PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter,
+    };
+    use sqlx::postgres::PgPoolOptions;
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers_modules::postgres::Postgres;
+
+    let container = Postgres::default().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+    let writer: Arc<dyn MetadataWriter> = Arc::new(
+        PostgresSingleCatalogMetadataWriter::new_with_init(&url)
+            .await
+            .unwrap(),
+    );
+    let temp = TempDir::new().unwrap();
+    writer
+        .set_data_path(temp.path().join("data").to_str().unwrap())
+        .unwrap();
+    let tables =
+        DuckLakeTableWriter::new(Arc::clone(&writer), Arc::new(LocalFileSystem::new())).unwrap();
+    let table = tables
+        .write_table("main", "t", &[batch(0..100)])
+        .await
+        .unwrap();
+    let table_id = table.table_id;
+    let provider: Arc<dyn MetadataProvider> = Arc::new(PostgresMetadataProvider::from_pool(
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(POOL_WAIT)
+            .connect(&url)
+            .await
+            .unwrap(),
+    ));
+    let watching = sqlx::PgPool::connect(&url).await.unwrap();
+
+    for (round, memoized) in [false, true].into_iter().enumerate() {
+        let through = i64::MAX;
+        let outer: Arc<dyn MetadataProvider> = match memoized {
+            true => Arc::new(
+                CatalogReadMemo::new(CatalogReadMemo::DEFAULT_MAX_BYTES)
+                    .bind(Arc::clone(&provider))
+                    .unwrap(),
+            ),
+            false => Arc::clone(&provider),
+        };
+        let read = outer.begin_consistent_read().unwrap().expect("a read");
+        let bound = Arc::clone(read.provider());
+        let head = bound.get_current_snapshot().unwrap();
+        let before = history(bound.as_ref(), table_id, through);
+
+        let first = 1000 * (round as i64 + 1);
+        tables
+            .append_table("main", "t", &[batch(first..first + 100)])
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE ducklake_snapshot_changes SET commit_extra_info = 'later'
+             WHERE snapshot_id = (SELECT MAX(snapshot_id) FROM ducklake_snapshot)",
+        )
+        .execute(&watching)
+        .await
+        .unwrap();
+
+        assert_eq!(history(bound.as_ref(), table_id, through), before);
+        assert_eq!(bound.get_current_snapshot().unwrap(), head);
+        read.end().unwrap();
+
+        let after = history(provider.as_ref(), table_id, through);
+        for (at, (before, after)) in before.iter().zip(&after).enumerate() {
+            // Whether a snapshot past every one is kept, and the first commit
+            // with the text from the second round on, do not change.
+            if at != 3 && (at != 5 || round == 0) {
+                assert_ne!(before, after, "read {at}, memoized {memoized}");
+            }
+        }
+    }
+}
+
 /// The optional tables of a single-catalog PostgreSQL catalog, which a catalog
 /// can lack and every read treats as empty.
 #[cfg(feature = "write-postgres")]

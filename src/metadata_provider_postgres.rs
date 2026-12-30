@@ -2700,6 +2700,55 @@ where
     }
 }
 
+/// Statements that must see one snapshot of the catalog, on the connection
+/// they run on.
+enum OneSnapshot<'a> {
+    /// An open consistent read's, whose transaction is of one snapshot
+    /// already. Beginning another on it would end the read with it.
+    InRead(&'a mut PgConnection),
+    /// A pooled one, with a transaction of its own.
+    Begun(sqlx::Transaction<'a, Postgres>),
+}
+
+impl<'a> OneSnapshot<'a> {
+    async fn on(connection: &'a mut CatalogConnection<'_, Postgres>) -> Result<Self> {
+        if connection.in_read() {
+            return Ok(Self::InRead(connection));
+        }
+        Ok(Self::Begun(
+            sqlx::Connection::begin_with(&mut **connection, CONSISTENT_READ_BEGIN).await?,
+        ))
+    }
+
+    /// End the transaction these statements began. An open read goes on.
+    async fn end(self) -> Result<()> {
+        if let Self::Begun(transaction) = self {
+            transaction.commit().await?;
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for OneSnapshot<'_> {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        match self {
+            Self::InRead(connection) => connection,
+            Self::Begun(transaction) => transaction,
+        }
+    }
+}
+
+impl std::ops::DerefMut for OneSnapshot<'_> {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        match self {
+            Self::InRead(connection) => connection,
+            Self::Begun(transaction) => transaction,
+        }
+    }
+}
+
 impl MetadataProvider for PostgresMetadataProvider {
     /// One pooled connection inside `BEGIN ISOLATION LEVEL REPEATABLE READ,
     /// READ ONLY`, whose snapshot the first read fixes.
@@ -2775,7 +2824,7 @@ impl MetadataProvider for PostgresMetadataProvider {
             )
             .bind(extra_info)
             .bind(after)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.connection().await?)
             .await?;
             Ok(row.try_get::<Option<i64>, _>(0)?)
         })
@@ -2851,7 +2900,7 @@ impl MetadataProvider for PostgresMetadataProvider {
             )
             .bind(table_id)
             .bind(after)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *self.connection().await?)
             .await?;
             rows.into_iter()
                 .map(|row| {
@@ -2893,12 +2942,8 @@ impl MetadataProvider for PostgresMetadataProvider {
         block_on(async {
             // Both reads see one snapshot of the catalog, so a flush committed between them
             // cannot move an inlined deletion out of the second's sight after the first.
-            let mut connection = self.pool.acquire().await?;
-            let mut tx = sqlx::Connection::begin_with(
-                &mut *connection,
-                "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-            )
-            .await?;
+            let mut connection = self.connection().await?;
+            let mut tx = OneSnapshot::on(&mut connection).await?;
             // The entries naming the table's rows within the window, split on the commas
             // outside quoted names as `snapshot_change_tokens` splits them, with whether the
             // catalog holds a removal of the table's rows that began at the snapshot: a delete
@@ -3035,7 +3080,7 @@ impl MetadataProvider for PostgresMetadataProvider {
                     }
                 }
             }
-            tx.commit().await?;
+            tx.end().await?;
             if newest {
                 changes.reverse();
             }
@@ -3066,12 +3111,8 @@ impl MetadataProvider for PostgresMetadataProvider {
             };
             // Every read sees one snapshot of the catalog, so a flush committed between two
             // of them cannot move rows out of the sight of both.
-            let mut connection = self.pool.acquire().await?;
-            let mut tx = sqlx::Connection::begin_with(
-                &mut *connection,
-                "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-            )
-            .await?;
+            let mut connection = self.connection().await?;
+            let mut tx = OneSnapshot::on(&mut connection).await?;
             let (kept, made): (bool, Option<String>) = sqlx::query_as(
                 "SELECT EXISTS (SELECT 1 FROM ducklake_snapshot WHERE snapshot_id = $1),
                         (SELECT changes_made FROM ducklake_snapshot_changes
@@ -3324,7 +3365,7 @@ impl MetadataProvider for PostgresMetadataProvider {
                     }
                 }
             }
-            tx.commit().await?;
+            tx.end().await?;
             Ok(changes)
         })
     }
@@ -3361,7 +3402,7 @@ impl MetadataProvider for PostgresMetadataProvider {
             )
             .bind(table_id)
             .bind(snapshot_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.connection().await?)
             .await?;
             Ok(row.try_get::<Option<i64>, _>(0)?)
         })
@@ -3457,7 +3498,7 @@ impl MetadataProvider for PostgresMetadataProvider {
             )
             .bind(first)
             .bind(through)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *self.connection().await?)
             .await?;
             Ok(match row {
                 Some(row) => Some((row.try_get(0)?, row.try_get(1)?)),
@@ -3475,7 +3516,7 @@ impl MetadataProvider for PostgresMetadataProvider {
                         EXISTS (SELECT 1 FROM ducklake_snapshot WHERE snapshot_id = $1)",
             )
             .bind(snapshot_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *self.connection().await?)
             .await?;
             Ok(SnapshotKept {
                 oldest: row.try_get(0)?,

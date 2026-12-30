@@ -2,12 +2,11 @@
 //! snapshot in one forward commit, each restored row keeping its `rowid`.
 //!
 //! Each scenario runs on every backend whose writer stages row mutations:
-//! SQLite and DuckDB per test, MySQL and multi-catalog PostgreSQL as one test
-//! per backend (one container, a fresh catalog per scenario). Single-catalog
-//! PostgreSQL refuses. Every restore is checked the same way
-//! ([`restore_and_check`]): `rowid, *` at the head equals `rowid, *` at the
-//! mark (in the current columns, when columns were added or widened since),
-//! the snapshot before the restore still reads what it read, and the crate's
+//! SQLite and DuckDB per test, MySQL and both PostgreSQL writers as one test
+//! per backend (one container, a fresh catalog per scenario). Every restore is
+//! checked the same way ([`restore_and_check`]): `rowid, *` at the head equals
+//! `rowid, *` at the mark (in the current columns, when columns were added or
+//! widened since), the snapshot before the restore still reads what it read, and the crate's
 //! change feed of each snapshot from the mark through the restore turns the
 //! rows before it into the rows at it. The last tests have official DuckLake
 //! read restored DuckDB catalogs, diff a change feed against this crate's, and
@@ -350,9 +349,14 @@ pub(crate) async fn restores_appends(make: MakeLake) {
     lake.append_parquet("t", &batch(11..=20, "b")).await;
     lake.append("t", &batch(102..=104, "j")).await;
     let result = restore_and_check(&lake, "t", mark).await;
-    assert_eq!(counts(&result), (13, 0, 1));
-    assert_eq!(lake.inlined_rows("t"), 2);
-    assert_eq!(lake.data_files("t"), 1);
+    let (ended, inlined, files) = if lake.inlines {
+        (1, 2, 1)
+    } else {
+        (2, 0, 2)
+    };
+    assert_eq!(counts(&result), (13, 0, ended));
+    assert_eq!(lake.inlined_rows("t"), inlined);
+    assert_eq!(lake.data_files("t"), files);
 
     let head = lake.head();
     let again = restore(&lake, "t", mark).await.unwrap();
@@ -403,7 +407,16 @@ pub(crate) async fn restores_deletes(make: MakeLake) {
     let inlined = lake.inlined_rows("t");
     let result = restore_and_check(&lake, "t", mark).await;
     assert_eq!(counts(&result), (0, 30, 0));
-    assert_eq!(lake.inlined_rows("t"), inlined + 30, "restored rows inline");
+    let restored = if lake.inlines {
+        30
+    } else {
+        0
+    };
+    assert_eq!(
+        lake.inlined_rows("t"),
+        inlined + restored,
+        "restored rows inline"
+    );
 }
 
 /// A delete file written before the mark and still the file's live one at
@@ -424,7 +437,7 @@ pub(crate) async fn restores_beside_a_kept_delete_file(make: MakeLake) {
     assert_eq!(lake.delete_files("t"), 1);
     lake.append("t", &batch([90], "n")).await;
     let result = restore_and_check(&lake, "t", mark).await;
-    assert_eq!(counts(&result), (1, 2, 0));
+    assert_eq!(counts(&result), (1, 2, usize::from(!lake.inlines)));
 }
 
 /// Updates since the mark, of Parquet and inlined rows, are undone: the new
@@ -622,7 +635,14 @@ pub(crate) async fn restores_partitioned(make: MakeLake) {
         .unwrap();
     let result = restore_and_check(&lake, "p", mark).await;
     assert_eq!(counts(&result), (0, 3, 0));
-    assert_eq!(lake.inlined_rows("p"), 3);
+    assert_eq!(
+        lake.inlined_rows("p"),
+        if lake.inlines {
+            3
+        } else {
+            0
+        }
+    );
 }
 
 /// A restore of more rows than one output file holds streams them into
@@ -734,8 +754,7 @@ pub(crate) async fn restores_across_flush_and_compaction(make: MakeLake) {
 
 /// Refusals: a snapshot not before the table's, one before the table
 /// existed, a read-only table, a column dropped or a partition-spec change
-/// since the mark, an expired mark, and a commit since the table was read. None of them
-/// commits anything.
+/// since the mark, and a commit since the table was read. None of them commits anything.
 pub(crate) async fn refusals(make: MakeLake) {
     let lake = make(Some(5)).await;
     Box::pin(refusals_of_reads(&lake)).await;
@@ -786,7 +805,7 @@ async fn refusals_of_reads(lake: &Lake) {
     assert!(matches!(error, DuckLakeError::InvalidConfig(_)), "{error}");
 }
 
-/// A dropped column, a partition-spec change and an expired mark.
+/// A dropped column and a partition-spec change.
 async fn refusals_of_changes(lake: &Lake) {
     // A column dropped since the mark.
     create(lake, "dr").await;
@@ -814,8 +833,11 @@ async fn refusals_of_changes(lake: &Lake) {
         "{error}"
     );
     assert_eq!(lake.head(), head);
+}
 
-    // An expired mark.
+/// An expired mark.
+async fn refuses_an_expired_mark(make: MakeLake) {
+    let lake = &make(Some(5)).await;
     create(lake, "e").await;
     lake.append_parquet("e", &batch(1..=5, "a")).await;
     let expired = lake.head();
@@ -1428,6 +1450,8 @@ fn evolved(ids: impl IntoIterator<Item = i64>, prefix: &str) -> RecordBatch {
 /// many and inlined when few; the columns stay.
 pub(crate) async fn restores_across_added_columns(make: MakeLake) {
     let lake = make(Some(5)).await;
+    // The single-catalog PostgreSQL writer widens no column.
+    let widens = lake.inlines;
     create(&lake, "a").await;
     lake.append_parquet("a", &batch(1..=20, "p")).await;
     lake.append("a", &batch(100..=102, "i")).await;
@@ -1443,13 +1467,18 @@ pub(crate) async fn restores_across_added_columns(make: MakeLake) {
     evolve(&lake, "a", &columns);
     columns.push(column_with_default("s", &DataType::Utf8, "dflt"));
     columns.push(column_with_default("d", &DataType::Int64, "7"));
-    columns.push(column_with_default("k", &DataType::Int32, "-3"));
-    evolve(&lake, "a", &columns);
-    lake.writer
-        .promote_column_type(lake.table_id("a"), "k", "int64")
-        .unwrap();
-    columns.pop();
+    if widens {
+        columns.push(column_with_default("k", &DataType::Int32, "-3"));
+        evolve(&lake, "a", &columns);
+        lake.writer
+            .promote_column_type(lake.table_id("a"), "k", "int64")
+            .unwrap();
+        columns.pop();
+    }
     columns.push(column_with_default("k", &DataType::Int64, "-3"));
+    if !widens {
+        evolve(&lake, "a", &columns);
+    }
     let changed = column_types(&lake, "a");
     lake.sql("DELETE FROM lake.main.a WHERE id <= 12 OR id = 101")
         .await
@@ -1719,7 +1748,8 @@ pub(crate) async fn nothing_to_undo(make: MakeLake) {
     assert_eq!(result, RestoreResult::default());
 }
 
-pub(crate) async fn all_scenarios(make: MakeLake) {
+/// The scenarios any backend that stages row mutations runs.
+async fn scenarios(make: MakeLake) {
     Box::pin(restores_appends(Arc::clone(&make))).await;
     Box::pin(restores_deletes(Arc::clone(&make))).await;
     Box::pin(restores_beside_a_kept_delete_file(Arc::clone(&make))).await;
@@ -1729,19 +1759,26 @@ pub(crate) async fn all_scenarios(make: MakeLake) {
     Box::pin(restores_mixes(Arc::clone(&make))).await;
     Box::pin(restores_partitioned(Arc::clone(&make))).await;
     Box::pin(restores_into_several_files(Arc::clone(&make))).await;
-    Box::pin(restores_across_flush_and_compaction(Arc::clone(&make))).await;
     Box::pin(refusals(Arc::clone(&make))).await;
     Box::pin(restores_through_a_catalog_read_memo(Arc::clone(&make))).await;
     Box::pin(restores_typed_columns(Arc::clone(&make))).await;
-    Box::pin(restores_across_widening(Arc::clone(&make))).await;
     Box::pin(restores_across_added_columns(Arc::clone(&make))).await;
+    Box::pin(added_not_null_columns(Arc::clone(&make))).await;
+    Box::pin(nothing_to_undo(make)).await;
+}
+
+/// [`scenarios`], and those of a backend that also compacts files, expires
+/// snapshots and widens columns.
+pub(crate) async fn all_scenarios(make: MakeLake) {
+    Box::pin(scenarios(Arc::clone(&make))).await;
+    Box::pin(restores_across_flush_and_compaction(Arc::clone(&make))).await;
+    Box::pin(refuses_an_expired_mark(Arc::clone(&make))).await;
+    Box::pin(restores_across_widening(Arc::clone(&make))).await;
     Box::pin(restores_partitioned_across_column_changes(Arc::clone(
         &make,
     )))
     .await;
-    Box::pin(added_not_null_columns(Arc::clone(&make))).await;
-    Box::pin(restores_across_expired_snapshots(Arc::clone(&make))).await;
-    Box::pin(nothing_to_undo(make)).await;
+    Box::pin(restores_across_expired_snapshots(make)).await;
 }
 
 macro_rules! per_backend {
@@ -1776,6 +1813,7 @@ per_backend!(
     restores_into_several_files,
     restores_across_flush_and_compaction,
     refusals,
+    refuses_an_expired_mark,
     restores_through_a_catalog_read_memo,
     restores_typed_columns,
     restores_across_widening,
@@ -1920,30 +1958,22 @@ async fn multicatalog_scenarios() {
     }
 }
 
-/// Single-catalog PostgreSQL stages no row mutation, so it refuses a
-/// restore as it refuses `UPDATE` and `DELETE`, committing nothing.
+/// The scenarios on single-catalog PostgreSQL, whose writer has no
+/// compaction, expiry or `promote_column_type`.
 #[cfg(feature = "write-postgres")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
 #[tokio::test(flavor = "multi_thread")]
-async fn postgres_single_catalog_refuses() {
+async fn postgres_single_catalog_scenarios() {
     use testcontainers::runners::AsyncRunner;
     let container = testcontainers_modules::postgres::Postgres::default()
         .start()
         .await
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let lake = crate::inlining_abstraction_tests::postgres_single(port)(Some(5)).await;
-    create(&lake, "t").await;
-    lake.append_parquet("t", &batch(1..=10, "a")).await;
-    let mark = lake.head();
-    lake.append_parquet("t", &batch(11..=20, "b")).await;
-    let head = lake.head();
-    let error = restore(&lake, "t", mark).await.unwrap_err();
-    assert!(
-        matches!(&error, DuckLakeError::Unsupported(m) if m.contains("stages row mutations")),
-        "{error}"
-    );
-    assert_eq!(lake.head(), head);
+    Box::pin(scenarios(
+        crate::inlining_abstraction_tests::postgres_single(port),
+    ))
+    .await;
 }
 
 // ---------------------------------------------------------------------------

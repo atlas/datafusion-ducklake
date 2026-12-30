@@ -169,6 +169,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A provider bound to a `CatalogReadMemo` answers `snapshot_kept`, `first_snapshots_missing`,
+  `find_snapshot_committed_with`, `get_table_head`, `list_table_changes`,
+  `list_table_row_changes` and `snapshot_row_changes` instead of refusing them as `Unsupported`,
+  which failed `DuckLakeTable::changed_keys` on its tables. On PostgreSQL these run inside an
+  open consistent read, whose connection and snapshot they did not use.
 - A keyed mutation also charges to the session's memory pool what it holds while it matches the
   table: each scan batch it reads, while it is matched; each batch's matching positions (and an
   update's new versions) until they are logged (and written); an update's existing deletions and

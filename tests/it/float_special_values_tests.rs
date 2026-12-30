@@ -1060,7 +1060,7 @@ async fn sqlite_legacy_inlined_floats_convert_beside_a_rowid_column() {
 
 /// Converting an earlier release's inlined table takes nothing from the
 /// catalog as SQL: a declared column type that would run statements is not
-/// interpolated. SQLite refuses a catalog whose index's stored SQL holds a
+/// interpolated, and an index's stored SQL is not replayed. SQLite refuses a catalog whose index's stored SQL holds a
 /// second statement, which never runs. `FLOAT` columns are converted as
 /// `DOUBLE` ones are.
 #[cfg(feature = "write-sqlite")]
@@ -1130,6 +1130,15 @@ async fn sqlite_legacy_inlined_table_rebuild_runs_no_catalog_sql() {
         .await
         .unwrap();
     assert_eq!(pwned, 0, "no statement from the catalog ran");
+    let replayed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name = 'evil'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        replayed, 0,
+        "an index is not made again from its stored SQL"
+    );
     let declared = sqlx::query_as::<_, (String, String)>(
         "SELECT name, type FROM pragma_table_info(?) WHERE name IN ('d', 'f') ORDER BY name",
     )

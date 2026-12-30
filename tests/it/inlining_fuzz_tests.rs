@@ -4020,7 +4020,7 @@ impl Run<'_> {
                     .map(|c| c.name.clone())
                     .collect();
                 let step = match self.rng.below(10) {
-                    0..=3 if !widenable.is_empty() => {
+                    0..=3 if self.lake.kind.inlines() && !widenable.is_empty() => {
                         Step::Widen(self.rng.pick(&widenable).clone())
                     },
                     9 if !droppable.is_empty() => {

@@ -3205,8 +3205,8 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     ///
     /// Snapshots that changed only other tables never move it, so it orders one table's
     /// changes without counting the lake's. Rewriting files without changing rows, as
-    /// compaction does, still moves it. It reads the same rows as
-    /// [`Self::list_table_changes`], and is quick with the same indexes.
+    /// compaction does, still moves it. The indexes that
+    /// [`Self::list_table_changes`] names serve it too.
     fn get_table_head(&self, _table_id: i64, _snapshot_id: i64) -> Result<Option<i64>> {
         Err(DuckLakeError::Unsupported(
             "table heads are not supported by this backend".to_string(),

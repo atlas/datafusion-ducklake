@@ -12,11 +12,11 @@
 //!    `_ducklake_internal_snapshot_id` and records `partial_max`, so time
 //!    travel and change feeds still attribute each row to its origin. A partial
 //!    file can itself be merged again, keeping each row's origin.
-//! 2. [`DuckLakeTable::rewrite_data_files`] rewrites a data file whose deleted
-//!    fraction (inlined deletions included) reaches a threshold (DuckDB's
-//!    default is 0.95): it writes the file's live rows to a new file,
-//!    preserving rowids, and retires both the old data file and its delete
-//!    file.
+//! 2. [`DuckLakeTable::rewrite_data_files`] rewrites the data files whose
+//!    deleted fraction (inlined deletions included) reaches a threshold
+//!    (DuckDB's default is 0.95): it packs their live rows into new files of up
+//!    to a target size, preserving rowids, and retires both the old data files
+//!    and their delete files.
 //!
 //! Both commit in one snapshot via `MetadataWriter::commit_compaction`: outputs
 //! are registered, sources (and a rewrite's delete files) are retired and
@@ -66,8 +66,8 @@ use crate::partition::PartitionSpec;
 use crate::row_id::EMBEDDED_SNAPSHOT_ID_COLUMN_NAME;
 use crate::sort::SortSpec;
 use crate::table::{
-    DuckLakeTable, MergeSourceFacts, RewrittenBatch, UpdateSourceScan, rewrite_output_schema,
-    rewrite_scanned_batch,
+    DuckLakeTable, MergeSourceFacts, RewriteDeletes, RewrittenBatch, UpdateSourceScan,
+    rewrite_output_schema, rewrite_scanned_batch,
 };
 use crate::table_writer::DuckLakeTableWriter;
 use crate::{DuckLakeError, Result};
@@ -107,9 +107,38 @@ pub struct MergeOptions {
     /// grows with the window: merging files of 4 KiB rows in 16 MiB row
     /// groups held about 130 MiB at 2 and 245 MiB at 8.
     ///
-    /// A delete rewrite takes no options: it reads its file's ranges the same
-    /// way, always 2 ahead.
+    /// A delete rewrite reads its files the same way, always 2 ahead.
     pub read_ahead_partitions: usize,
+    /// Where a merge of a sorted table sorts: `None` sorts in the session's
+    /// pool, as any DataFusion sort does. See [`SortOptions`].
+    pub sort: Option<SortOptions>,
+}
+
+/// Memory a compaction's sort of a sorted table runs in, apart from the
+/// session's pool, for [`MergeOptions::sort`] and [`RewriteOptions::sort`].
+///
+/// DataFusion's sort spills only when its pool refuses it more, so in the
+/// session's pool it holds as much as that pool gives before it spills,
+/// which with nothing else spilling is the whole pool. With these options
+/// the sources and their read-ahead still read in the session's pool, and
+/// only the sort reserves from `pool`, a pool the caller sizes for it (such
+/// as a capped view of the session's pool): it spills once `pool` refuses
+/// it.
+///
+/// The sort sorts in place, sets aside at most a quarter of `pool`'s limit
+/// for its merge, and cuts each batch it reads into batches of at most
+/// `batch_bytes` of rows, by the batch's average row width (a single wider
+/// row is a batch of its own), sizing the batches it builds the same way
+/// from its first rows. When every sort key is a column, view columns are
+/// sorted in their offset layout and come back as views. The rows written
+/// are those of a sort in the session's pool, in the same order.
+#[derive(Debug, Clone)]
+pub struct SortOptions {
+    /// The pool the sort reserves from.
+    pub pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// The most bytes of rows one batch the sort buffers or spills holds.
+    /// `0` is refused.
+    pub batch_bytes: usize,
 }
 
 /// Default [`MergeOptions::read_ahead_partitions`], and what a delete
@@ -126,6 +155,7 @@ impl Default for MergeOptions {
             max_merged_files: 1024,
             min_file_size: 0,
             read_ahead_partitions: DEFAULT_READ_AHEAD_PARTITIONS,
+            sort: None,
         }
     }
 }
@@ -141,6 +171,15 @@ pub struct RewriteOptions {
     /// their delete fraction. This supports explicit physical maintenance such
     /// as re-applying a table sort order without changing logical rows.
     pub data_file_ids: Option<Vec<i64>>,
+    /// Where a rewrite of a sorted table sorts: `None` sorts in the session's
+    /// pool. See [`SortOptions`].
+    pub sort: Option<SortOptions>,
+    /// Pack the live rows of the rewritten files into files of about this many
+    /// bytes, as official does; `None` is the table's `target_file_size`
+    /// option, or 512 MiB where it sets none. Only files of one schema version
+    /// and one partition are packed together, each counted at its size times
+    /// its live fraction. `Some(0)` writes one file per rewritten file.
+    pub target_file_size: Option<u64>,
 }
 
 impl Default for RewriteOptions {
@@ -148,6 +187,8 @@ impl Default for RewriteOptions {
         Self {
             delete_threshold: 0.95,
             data_file_ids: None,
+            sort: None,
+            target_file_size: None,
         }
     }
 }
@@ -301,10 +342,20 @@ struct CompactionSourceExec {
     /// `partial_max` — so rows would be served at snapshots before they
     /// existed, with the sources retired in the same commit.
     observed_max_origin: Arc<AtomicI64>,
+    /// The file's deletes, for a rewrite: read when a partition starts and
+    /// masked here, so a plan over many files holds only those of the files
+    /// being read. `None` when the file has none, as a merge source.
+    deletes: Option<Arc<RewriteDeletes>>,
     properties: Arc<PlanProperties>,
 }
 
 impl CompactionSourceExec {
+    /// Mask the source's rows with `deletes`.
+    fn with_deletes(mut self, deletes: Option<Arc<RewriteDeletes>>) -> Self {
+        self.deletes = deletes;
+        self
+    }
+
     fn new(
         scan: Arc<UpdateSourceScan>,
         physical_schema: SchemaRef,
@@ -333,6 +384,7 @@ impl CompactionSourceExec {
             schema,
             origin,
             observed_max_origin,
+            deletes: None,
             properties,
         }
     }
@@ -387,12 +439,15 @@ impl ExecutionPlan for CompactionSourceExec {
         })?;
         let mut scan = UpdateSourceScan::clone(&self.scan);
         scan.scan = child;
-        Ok(Arc::new(CompactionSourceExec::new(
-            Arc::new(scan),
-            Arc::clone(&self.physical_schema),
-            self.origin,
-            Arc::clone(&self.observed_max_origin),
-        )))
+        Ok(Arc::new(
+            CompactionSourceExec::new(
+                Arc::new(scan),
+                Arc::clone(&self.physical_schema),
+                self.origin,
+                Arc::clone(&self.observed_max_origin),
+            )
+            .with_deletes(self.deletes.clone()),
+        ))
     }
 
     fn execute(
@@ -400,7 +455,11 @@ impl ExecutionPlan for CompactionSourceExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let input = self.scan.scan.execute(partition, context)?;
+        let input = self.scan.scan.execute(partition, Arc::clone(&context))?;
+        let input = match &self.deletes {
+            None => input,
+            Some(deletes) => live_rows(input, Arc::clone(deletes), self.scan.pos_index, context),
+        };
         let scan = Arc::clone(&self.scan);
         let physical_schema = Arc::clone(&self.physical_schema);
         let rewrite_schema = Arc::clone(&self.rewrite_schema);
@@ -468,6 +527,23 @@ impl ExecutionPlan for CompactionSourceExec {
     }
 }
 
+/// The rows of `input`, a scan of one data file, that `deletes` leaves live.
+/// The deletes are read at the first poll and held until the stream ends.
+fn live_rows(
+    input: SendableRecordBatchStream,
+    deletes: Arc<RewriteDeletes>,
+    pos_index: usize,
+    context: Arc<TaskContext>,
+) -> SendableRecordBatchStream {
+    let schema = input.schema();
+    let rows = futures::stream::once(async move {
+        let deleted = deletes.positions(&context).await?;
+        Ok::<_, DataFusionError>(input.map(move |batch| deleted.live_rows(batch?, pos_index)))
+    })
+    .try_flatten();
+    Box::pin(RecordBatchStreamAdapter::new(schema, rows))
+}
+
 /// Pull from `stream` until the first batch that carries rows, then hand back
 /// the stream with that batch put in front of it. `None` means the whole stream
 /// was empty, so the compaction has nothing to write and must create no file.
@@ -501,19 +577,28 @@ async fn first_nonempty(
 /// fails it here. The order is a layout preference, so such a key writes the
 /// rows unsorted rather than fail the compaction, as an insert keeps their
 /// arrival order. `unsorted` re-executes the sources from a fresh plan state
-/// (`reset_plan_states`); an error that is not the key's (a source that
-/// cannot be read) fails that run too.
+/// (`reset_plan_states`).
+///
+/// Only a key's failure falls back, told apart by its tag
+/// ([`crate::sort::tag_key_failures`] on `sorted`'s ordering). Any other error
+/// (a source that cannot be read, a sort that runs out of memory or of spill
+/// disk) fails the compaction: written unsorted, the file would keep that
+/// order for good, with nothing to say why.
 async fn first_nonempty_sorted(
     sorted: Result<SendableRecordBatchStream>,
     unsorted: impl FnOnce() -> Result<SendableRecordBatchStream>,
 ) -> Result<Option<SendableRecordBatchStream>> {
-    match sorted.map(first_nonempty) {
-        Ok(first) => match first.await {
-            Ok(first) => Ok(first),
-            Err(_) => first_nonempty(unsorted()?).await,
+    let failed = match sorted {
+        Ok(sorted) => match first_nonempty(sorted).await {
+            Ok(first) => return Ok(first),
+            Err(error) => error,
         },
-        Err(_) => first_nonempty(unsorted()?).await,
+        Err(error) => error,
+    };
+    if !crate::sort::is_sort_key_failure(&failed) {
+        return Err(failed);
     }
+    first_nonempty(unsorted()?).await
 }
 
 /// A file's partition identity, normalized for grouping and comparison: the spec
@@ -529,6 +614,57 @@ fn partition_key(file: &DuckLakeTableFile) -> (Option<i64>, Vec<Option<String>>)
         file.partition_id,
         values.into_iter().map(|(_, value)| value).collect(),
     )
+}
+
+/// Group the files of a rewrite into the files it writes, as official does for
+/// one (`GenerateCompactions`, `ducklake_compaction_functions.cpp`): files of
+/// one schema version and one partition, in the order of `begin_snapshot`,
+/// `row_id_start` (`NULL` last) and `data_file_id`, each counted at its size
+/// times its live fraction. A group ends before the file that would leave it no
+/// closer to `target` than it is.
+///
+/// `live_fraction` is the share of a file's rows that are not deleted. A file
+/// of unknown schema version, and with a `target` of 0 every file, is a group
+/// of its own.
+fn rewrite_bins(
+    mut files: Vec<&DuckLakeTableFile>,
+    target: u64,
+    live_fraction: impl Fn(&DuckLakeTableFile) -> f64,
+) -> Vec<Vec<&DuckLakeTableFile>> {
+    files.sort_by_key(|f| {
+        (
+            f.schema_version,
+            partition_key(f),
+            f.begin_snapshot,
+            f.row_id_start.is_none(),
+            f.row_id_start,
+            f.data_file_id,
+        )
+    });
+    let mut bins: Vec<Vec<&DuckLakeTableFile>> = Vec::new();
+    let mut packed: u64 = 0;
+    for file in files {
+        let live = (file.file.file_size_bytes.max(0) as f64 * live_fraction(file)) as u64;
+        let joins = target > 0
+            && file.schema_version.is_some()
+            && bins.last().is_some_and(|bin| {
+                bin[0].schema_version == file.schema_version
+                    && partition_key(bin[0]) == partition_key(file)
+            })
+            && (packed == 0
+                || packed.saturating_add(live).abs_diff(target) < packed.abs_diff(target));
+        match bins.last_mut() {
+            Some(bin) if joins => {
+                bin.push(file);
+                packed = packed.saturating_add(live);
+            },
+            _ => {
+                bins.push(vec![file]);
+                packed = live;
+            },
+        }
+    }
+    bins
 }
 
 /// Re-key normalized partition values back to the `(partition_key_index, value)`
@@ -564,10 +700,22 @@ pub(crate) fn compaction_ordering(
     let Some(sort_spec) = sort_spec else {
         return Ok(None);
     };
-    Ok(LexOrdering::new(crate::sort::sort_exprs(
-        sort_spec,
-        data_schema,
-    )?))
+    let Some(ordering) = LexOrdering::new(crate::sort::sort_exprs(sort_spec, data_schema)?) else {
+        return Ok(None);
+    };
+    // A key of a type DataFusion's sort cannot order (a map, say) is one
+    // DataFusion cannot plan: the rows keep their order, as for any such key,
+    // rather than fail every compaction of the table.
+    let sortable = ordering
+        .iter()
+        .map(|key| {
+            key.expr
+                .data_type(data_schema)
+                .map(|data_type| arrow::row::SortField::new_with_options(data_type, key.options))
+        })
+        .collect::<DataFusionResult<Vec<_>>>()
+        .is_ok_and(|fields| arrow::row::RowConverter::supports_fields(&fields));
+    Ok(sortable.then_some(ordering))
 }
 
 /// Stream already-materialized rewrite output through the same path as a
@@ -585,7 +733,7 @@ pub(crate) fn sorted_rewrite_batches(
         .schema();
     let input = MemorySourceConfig::try_new_exec(&[batches], schema, None)?;
     // One in-memory partition: nothing to read ahead.
-    sorted_rewrite_output(context, input, ordering, 0)
+    sorted_rewrite_output(context, input, ordering, 0, None)
 }
 
 /// Stream compaction output through DataFusion's spilling sort.
@@ -604,11 +752,15 @@ pub(crate) fn sorted_rewrite_batches(
 /// for rowid-adjacent ones, which write in source order too; either order is
 /// safe, since each row carries its rowid (and origin snapshot) as columns,
 /// and delete positions are resolved by rescanning the rewritten file.
+///
+/// With `sort`, the sources read in `context` and only the sort reserves from
+/// `sort`'s pool ([`SortOptions`]).
 pub(crate) fn sorted_rewrite_output(
     context: Arc<TaskContext>,
     input: Arc<dyn ExecutionPlan>,
     ordering: Option<&LexOrdering>,
     read_ahead: usize,
+    sort: Option<&SortOptions>,
 ) -> Result<SendableRecordBatchStream> {
     let schema = input.schema();
     let input: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1 {
@@ -630,9 +782,181 @@ pub(crate) fn sorted_rewrite_output(
     let Some(ordering) = ordering else {
         return Ok(input.execute(0, context)?);
     };
+    if let Some(sort) = sort {
+        return sorted_in_pool(context, input, ordering, sort);
+    }
     let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering.clone(), input));
     let output = Arc::new(ColumnRenameExec::new(sorted, schema, HashMap::new()));
     Ok(output.execute(0, context)?)
+}
+
+/// `input`, one partition, sorted by `ordering` in `sort`'s pool: `input`
+/// executes in `context`, so its reads and read-ahead are charged where they
+/// would be without `sort`, and the sort runs in a task context of its own
+/// on `sort.pool` ([`crate::keyed_mutation::staged::sort_context`]), fed
+/// batches of at most `sort.batch_bytes` of rows ([`SortOptions`]).
+///
+/// The keys are evaluated over each batch as it arrives, in the types they
+/// were planned against, and sorted as columns of their own, as a keyed
+/// mutation sorts its staged rows: so every column, keys included, can be
+/// sorted in the offset layout ([`crate::keyed_mutation::staged::sort_schema`]),
+/// whose batches are charged for what they hold. A key that fails to
+/// evaluate fails the stream with a [`crate::sort::SortKeyFailure`].
+fn sorted_in_pool(
+    context: Arc<TaskContext>,
+    input: Arc<dyn ExecutionPlan>,
+    ordering: &LexOrdering,
+    sort: &SortOptions,
+) -> Result<SendableRecordBatchStream> {
+    use crate::keyed_mutation::staged::{SortInput, relaid, row_bytes, sort_context, sort_schema};
+    use crate::sort::SortKeyFailure;
+    use datafusion::execution::memory_pool::MemoryLimit;
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::expressions::Column;
+
+    if sort.batch_bytes == 0 {
+        return Err(DuckLakeError::InvalidConfig(
+            "SortOptions::batch_bytes must be above 0".to_string(),
+        ));
+    }
+    let output = input.schema();
+    let width = output.fields().len();
+    let tagged = |error: DataFusionError| {
+        if crate::sort::is_sort_key_failure(&error) {
+            error
+        } else {
+            DataFusionError::External(Box::new(SortKeyFailure(error)))
+        }
+    };
+    // `output`'s columns, then one column per key.
+    let mut fields: Vec<_> = output.fields().iter().cloned().collect();
+    let mut keyed = Vec::with_capacity(ordering.len());
+    for (index, key) in ordering.iter().enumerate() {
+        let data_type = key.expr.data_type(&output).map_err(tagged)?;
+        fields.push(Arc::new(Field::new(
+            format!("__ducklake_sort_{index}"),
+            data_type,
+            true,
+        )));
+        keyed.push(PhysicalSortExpr::new(
+            Arc::new(Column::new(
+                &format!("__ducklake_sort_{index}"),
+                width + index,
+            )),
+            key.options,
+        ));
+    }
+    let keyed_schema = Arc::new(Schema::new_with_metadata(fields, output.metadata().clone()));
+    let schema = sort_schema(&keyed_schema);
+    let keyed = LexOrdering::new(keyed)
+        .ok_or_else(|| DuckLakeError::Internal("a compaction sort needs a key".to_string()))?;
+    let keys: Vec<Arc<dyn PhysicalExpr>> =
+        ordering.iter().map(|key| Arc::clone(&key.expr)).collect();
+    let rows = input.execute(0, Arc::clone(&context))?;
+    let (pool, batch_bytes) = (Arc::clone(&sort.pool), sort.batch_bytes);
+    let sorted_schema = Arc::clone(&output);
+    let sorted = async move {
+        let mut rows: futures::stream::BoxStream<'static, DataFusionResult<RecordBatch>> = {
+            let schema = Arc::clone(&schema);
+            rows.map(move |batch| {
+                let batch = batch?;
+                let n = batch.num_rows();
+                let mut columns = batch.columns().to_vec();
+                for key in &keys {
+                    columns.push(
+                        key.evaluate(&batch)
+                            .and_then(|value| value.into_array(n))
+                            .map_err(tagged)?,
+                    );
+                }
+                let keyed = RecordBatch::try_new_with_options(
+                    Arc::clone(&keyed_schema),
+                    columns,
+                    &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(n)),
+                )?;
+                relaid(&keyed, &schema)
+            })
+            .boxed()
+        };
+        // Sized from the first batch with rows; an error reaches the sort's
+        // reader, as any later batch's does.
+        let mut leading = Vec::new();
+        let first = loop {
+            match rows.next().await {
+                Some(Ok(batch)) if batch.num_rows() == 0 => leading.push(Ok(batch)),
+                other => break other,
+            }
+        };
+        let piece_rows = move |row_bytes: usize, most: usize| {
+            (batch_bytes / row_bytes.max(1)).clamp(1, most.max(1))
+        };
+        let batch_rows = piece_rows(
+            first
+                .as_ref()
+                .and_then(|batch| batch.as_ref().ok())
+                .map_or(1, row_bytes),
+            context.session_config().batch_size(),
+        );
+        // Copies, not slices: a slice is charged with the whole of the
+        // buffers it shares. Each piece is copied as the sort asks for it.
+        let rows = futures::stream::iter(leading.into_iter().chain(first))
+            .chain(rows)
+            .map(move |batch| {
+                let batch = batch?;
+                let fit = piece_rows(row_bytes(&batch), usize::MAX);
+                let pieces: futures::stream::BoxStream<'static, DataFusionResult<RecordBatch>> =
+                    if batch.num_rows() <= fit {
+                        futures::stream::once(async move { Ok(batch) }).boxed()
+                    } else {
+                        let rows = batch.num_rows();
+                        futures::stream::iter((0..rows).step_by(fit))
+                            .map(move |start| {
+                                let end = (start + fit).min(rows);
+                                let positions = arrow::array::UInt64Array::from_iter_values(
+                                    start as u64..end as u64,
+                                );
+                                Ok(arrow::compute::take_record_batch(&batch, &positions)?)
+                            })
+                            .boxed()
+                    };
+                Ok::<_, DataFusionError>(pieces)
+            })
+            .try_flatten()
+            .boxed();
+        let input = Arc::new(StreamingTableExec::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(SortInput {
+                schema: Arc::clone(&schema),
+                rows: std::sync::Mutex::new(Some(rows)),
+            })],
+            None,
+            Vec::<LexOrdering>::new(),
+            false,
+            None,
+        )?);
+        let limit = match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => limit,
+            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+        };
+        let sort_context =
+            sort_context(&context, pool, limit, batch_rows).map_err(DataFusionError::from)?;
+        let sorted = SortExec::new(keyed, input).execute(0, sort_context)?;
+        let data: Vec<usize> = (0..width).collect();
+        Ok::<_, DataFusionError>(sorted.map(move |batch| {
+            let batch = batch?.project(&data)?;
+            let batch = relaid(&batch, &sorted_schema)?;
+            Ok(RecordBatch::try_new_with_options(
+                Arc::clone(&sorted_schema),
+                batch.columns().to_vec(),
+                &arrow::record_batch::RecordBatchOptions::new()
+                    .with_row_count(Some(batch.num_rows())),
+            )?)
+        }))
+    };
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        output,
+        futures::stream::once(sorted).try_flatten(),
+    )))
 }
 
 /// The partitions of a plan read in order, `read_ahead` past the one being
@@ -1333,7 +1657,10 @@ impl DuckLakeTable {
         // bounds each output near target_file_size, so no extra file rollover is
         // needed here.
         let sort_spec = self.live_sort_spec()?;
-        let ordering = compaction_ordering(physical_schema.as_ref(), sort_spec.as_ref())?;
+        // Tagged, so a key that fails to evaluate is the one error that writes
+        // the bin unsorted (`first_nonempty_sorted`).
+        let ordering = compaction_ordering(physical_schema.as_ref(), sort_spec.as_ref())?
+            .map(|ordering| crate::sort::tag_key_failures(&ordering));
         // Only for naming the output's Hive directory; the partition identity a
         // merged file carries comes from its sources, not from this.
         let live_partition_spec = self.live_partition_spec()?;
@@ -1449,6 +1776,7 @@ impl DuckLakeTable {
                         input,
                         None,
                         opts.read_ahead_partitions,
+                        None,
                     ),
                 }
             };
@@ -1465,6 +1793,7 @@ impl DuckLakeTable {
                                 input,
                                 Some(ordering),
                                 opts.read_ahead_partitions,
+                                opts.sort.as_ref(),
                             )
                         });
                     first_nonempty_sorted(sorted, unsorted).await?
@@ -1555,11 +1884,12 @@ impl DuckLakeTable {
     /// Rewrite data files whose deleted fraction is at least
     /// `opts.delete_threshold`, dropping their deleted rows, in ONE snapshot.
     ///
-    /// For each live file with a delete file masking at least that fraction of
-    /// its rows, the file's LIVE rows are read (delete-aware) and written to a
-    /// new file that preserves each row's original rowid; the old data file AND
-    /// its delete file are retired and scheduled for deletion. A file whose rows
-    /// are entirely deleted is retired with no replacement.
+    /// The LIVE rows of the files with at least that fraction of their rows
+    /// deleted are read (delete-aware) and packed into new files of up to about
+    /// [`RewriteOptions::target_file_size`], files of one schema version and one
+    /// partition together, as official packs them. Each row keeps its original
+    /// rowid; the old data files AND their delete files are retired. Files whose
+    /// rows are all deleted are retired with no replacement.
     ///
     /// Returns no-op metrics (and commits no snapshot) when no file exceeds the
     /// threshold. Errors if the table is read-only or `delete_threshold` is
@@ -1782,20 +2112,23 @@ impl DuckLakeTable {
             .map(|ids| ids.into_iter().collect::<HashSet<_>>());
         // Read in one consistent read of the catalog, so that a flush of
         // inlined deletions meanwhile cannot show a file without its deletions.
-        let (table_files, inlined_deletes) = self.read_consistently(|table| {
+        let (table_files, mut inlined_deletes) = self.read_consistently(|table| {
             Ok::<_, DuckLakeError>((table.files()?, table.inlined_deletes_by_file()?))
         })?;
+        // A file's deleted rows, Parquet and inlined deletes both.
+        let delete_count = |tf: &DuckLakeTableFile| {
+            tf.delete_count.unwrap_or(0)
+                + inlined_deletes
+                    .get(&tf.data_file_id)
+                    .map_or(0, |positions| positions.len() as i64)
+        };
         let candidates: Vec<&DuckLakeTableFile> = table_files
             .iter()
             .filter(|tf| match &selected_ids {
                 Some(selected_ids) => selected_ids.contains(&tf.data_file_id),
-                // Automatic selection counts both Parquet and inlined deletes.
                 None => {
                     let record_count = tf.max_row_count.unwrap_or(0);
-                    let inlined_count = inlined_deletes
-                        .get(&tf.data_file_id)
-                        .map_or(0, |positions| positions.len() as i64);
-                    let delete_count = tf.delete_count.unwrap_or(0) + inlined_count;
+                    let delete_count = delete_count(tf);
                     delete_count > 0
                         && record_count > 0
                         && delete_count as f64 / record_count as f64 >= opts.delete_threshold
@@ -1805,13 +2138,27 @@ impl DuckLakeTable {
         if candidates.is_empty() {
             return Ok(CompactionResult::empty());
         }
+        let target_file_size = opts.target_file_size.unwrap_or_else(|| {
+            self.write_options()
+                .target_file_size
+                .unwrap_or(crate::table_writer::DEFAULT_TARGET_FILE_SIZE) as u64
+        });
+        let bins = rewrite_bins(candidates, target_file_size, |tf| {
+            let records = tf.max_row_count.unwrap_or(0);
+            if records <= 0 {
+                return 1.0;
+            }
+            (1.0 - delete_count(tf) as f64 / records as f64).clamp(0.0, 1.0)
+        });
 
-        // Re-apply the table's live sort order to each rewritten file so its rows
+        // Re-apply the table's live sort order to each file written so its rows
         // stay ordered (tight min/max) after the delete-driven rewrite.
         let sort_spec = self.live_sort_spec()?;
-        let ordering = compaction_ordering(physical_schema.as_ref(), sort_spec.as_ref())?;
+        // Tagged, as a merge's (`first_nonempty_sorted`).
+        let ordering = compaction_ordering(physical_schema.as_ref(), sort_spec.as_ref())?
+            .map(|ordering| crate::sort::tag_key_failures(&ordering));
         // Only for naming the output's Hive directory (see `partition_path_names`);
-        // a rewritten file inherits its partition identity from the file it replaces.
+        // a file written inherits its partition identity from the files it replaces.
         let live_partition_spec = self.live_partition_spec()?;
 
         let mut sources: Vec<CompactionSourceFile> = Vec::new();
@@ -1819,24 +2166,35 @@ impl DuckLakeTable {
         let mut files_processed = 0usize;
         let mut rows_written = 0i64;
 
-        for tf in candidates {
-            // A rewrite replaces ONE source file, so its scan is already the
-            // whole set; `build_update_scan` splits it across partitions itself,
-            // since this plan is executed directly and never reaches the
-            // optimizer's repartition rule. Rowid lineage rides out of the scan
-            // as a column, so the sort and the parquet write consume the plan
-            // directly instead of a fully collected `Vec<RecordBatch>`.
-            let scan = self
-                .build_update_scan(state, tf, inlined_deletes.get(&tf.data_file_id))
-                .await?;
-            let source: Arc<dyn ExecutionPlan> = Arc::new(CompactionSourceExec::new(
-                Arc::new(scan),
-                Arc::clone(&physical_schema),
-                // A delete-rewrite emits no origin column, so nothing raises
-                // this and nothing reads it.
-                None,
-                Arc::new(AtomicI64::new(i64::MIN)),
-            ));
+        for bin in bins {
+            // Every source of the bin is a leaf of one plan, as in a merge, so
+            // it is read a few files at a time however many it packs. The scan
+            // of a file splits it across partitions itself, since this plan is
+            // executed directly and never reaches the optimizer's repartition
+            // rule. Rowid lineage rides out of the scan as a column.
+            let mut leaves: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(bin.len());
+            for tf in &bin {
+                let (scan, deletes) = self
+                    .build_rewrite_scan(state, tf, inlined_deletes.remove(&tf.data_file_id))
+                    .await?;
+                leaves.push(Arc::new(
+                    CompactionSourceExec::new(
+                        Arc::new(scan),
+                        Arc::clone(&physical_schema),
+                        // A delete-rewrite emits no origin column, so nothing
+                        // raises this and nothing reads it.
+                        None,
+                        Arc::new(AtomicI64::new(i64::MIN)),
+                    )
+                    .with_deletes(deletes),
+                ));
+                sources.push(CompactionSourceFile {
+                    data_file_id: tf.data_file_id,
+                    delete_file_id: tf.delete_file_id,
+                });
+                files_processed += 1;
+            }
+            let source = UnionExec::try_new(leaves)?;
             // Fresh plan state, as for a merge: the sorted run drained the
             // scan's shared file queue.
             let unsorted = || {
@@ -1845,6 +2203,7 @@ impl DuckLakeTable {
                     reset_plan_states(Arc::clone(&source))?,
                     None,
                     DEFAULT_READ_AHEAD_PARTITIONS,
+                    None,
                 )
             };
             let sorted = match ordering.as_ref() {
@@ -1855,26 +2214,20 @@ impl DuckLakeTable {
                         Arc::clone(&source),
                         Some(ordering),
                         DEFAULT_READ_AHEAD_PARTITIONS,
+                        opts.sort.as_ref(),
                     );
                     first_nonempty_sorted(sorted, unsorted).await?
                 },
             };
 
-            files_processed += 1;
-            sources.push(CompactionSourceFile {
-                data_file_id: tf.data_file_id,
-                delete_file_id: tf.delete_file_id,
-            });
-
-            // Every row deleted: the source is retired with no replacement.
+            // Every row deleted: the sources are retired with no replacement.
             let Some(sorted) = sorted else {
                 continue;
             };
 
-            // The rewrite drops deleted rows from ONE source file, so the output
-            // holds a subset of that file's rows and therefore its exact
-            // partition: inherit the identity and the Hive directory.
-            let (partition_id, partition_values) = partition_key(tf);
+            // Every source of a bin is of one partition, and the output holds a
+            // subset of their rows: inherit the identity and the Hive directory.
+            let (partition_id, partition_values) = partition_key(bin[0]);
             let subpath = partition_id
                 .filter(|_| self.write_options().hive_file_pattern.unwrap_or(true))
                 .map(|pid| {
@@ -1883,7 +2236,7 @@ impl DuckLakeTable {
                         pid,
                         &partition_values,
                         &top_level_column_ids,
-                        tf,
+                        bin[0],
                     )
                 });
             let file = table_writer
@@ -2093,7 +2446,7 @@ impl crate::DuckLakeCatalog {
                             .get_schema_by_name(&schema, provider.get_current_snapshot()?)?
                             .map(|meta| meta.schema_id),
                     )?,
-                    data_file_ids: None,
+                    ..RewriteOptions::default()
                 };
                 let rewritten = handle.rewrite_data_files(state, options).await?;
                 if rewritten.did_work() {
@@ -2371,6 +2724,352 @@ mod tests {
             (Arc::new(exec), peak)
         }
 
+        /// A pool that records the most it held and the consumers that
+        /// reserved from it.
+        #[derive(Debug)]
+        struct Recording {
+            inner: GreedyMemoryPool,
+            peak: AtomicUsize,
+            consumers: std::sync::Mutex<HashSet<String>>,
+        }
+
+        impl Recording {
+            fn new(limit: usize) -> Arc<Self> {
+                Arc::new(Self {
+                    inner: GreedyMemoryPool::new(limit),
+                    peak: AtomicUsize::new(0),
+                    consumers: Default::default(),
+                })
+            }
+
+            fn saw(&self, name: &str) -> bool {
+                self.consumers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.contains(name))
+            }
+
+            fn note(&self, reservation: &MemoryReservation) {
+                self.consumers
+                    .lock()
+                    .unwrap()
+                    .insert(reservation.consumer().name().to_string());
+                self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
+            }
+        }
+
+        impl std::fmt::Display for Recording {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "Recording({})", self.inner)
+            }
+        }
+
+        impl MemoryPool for Recording {
+            fn name(&self) -> &str {
+                "recording"
+            }
+
+            fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+                self.inner.grow(reservation, additional);
+                self.note(reservation);
+            }
+
+            fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+                self.inner.shrink(reservation, shrink);
+            }
+
+            fn try_grow(
+                &self,
+                reservation: &MemoryReservation,
+                additional: usize,
+            ) -> DataFusionResult<()> {
+                self.inner.try_grow(reservation, additional)?;
+                self.note(reservation);
+                Ok(())
+            }
+
+            fn reserved(&self) -> usize {
+                self.inner.reserved()
+            }
+
+            fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+                self.inner.memory_limit()
+            }
+        }
+
+        fn descending() -> LexOrdering {
+            LexOrdering::new(vec![datafusion::physical_expr::PhysicalSortExpr::new(
+                Arc::new(datafusion::physical_expr::expressions::Column::new("n", 0)),
+                arrow::compute::SortOptions {
+                    descending: true,
+                    nulls_first: false,
+                },
+            )])
+            .unwrap()
+        }
+
+        /// Regression. With `SortOptions`, the sort reserves only from its
+        /// own pool and spills there, while the sources' read-ahead stays in
+        /// the session's pool; every row arrives, sorted. Without them, the
+        /// sort reserves from the session's pool.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_sort_in_its_own_pool_spills_there_and_reads_in_the_sessions() {
+            // The rows are about 192 KiB, which a sort holds twice over.
+            const SORT_POOL: usize = 128 * 1024;
+            let session = Recording::new(usize::MAX);
+            let sort_pool = Recording::new(SORT_POOL);
+            let options = SortOptions {
+                pool: Arc::clone(&sort_pool) as Arc<dyn MemoryPool>,
+                batch_bytes: 8 * 1024,
+            };
+            let output = sorted_rewrite_output(
+                context(Arc::clone(&session) as Arc<dyn MemoryPool>),
+                input(),
+                Some(&descending()),
+                2,
+                Some(&options),
+            )
+            .unwrap();
+            let got = values(output).await;
+            let every: Vec<i64> = (0..(PARTITIONS * BATCHES * ROWS) as i64).rev().collect();
+            assert_eq!(got, every, "every row, sorted descending");
+            assert!(
+                sort_pool.saw("ExternalSorter"),
+                "the sort reserved from its pool"
+            );
+            assert!(
+                !session.saw("ExternalSorter"),
+                "the sort reserved nothing from the session's pool"
+            );
+            assert!(
+                session.saw("ReadAhead"),
+                "the read-ahead stays in the session's pool"
+            );
+            assert!(sort_pool.peak.load(Ordering::SeqCst) <= SORT_POOL);
+        }
+
+        /// A batch size of 0 is refused.
+        #[test]
+        fn a_sort_of_zero_batch_bytes_is_refused() {
+            let options = SortOptions {
+                pool: Arc::new(GreedyMemoryPool::new(1 << 20)),
+                batch_bytes: 0,
+            };
+            assert!(
+                sorted_rewrite_output(
+                    context(Arc::new(GreedyMemoryPool::new(usize::MAX))),
+                    input(),
+                    Some(&descending()),
+                    2,
+                    Some(&options),
+                )
+                .is_err()
+            );
+        }
+
+        /// Regression. A sort its pool refuses fails the compaction instead
+        /// of writing the rows unsorted: the unsorted run is never read.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_sort_out_of_memory_fails_rather_than_writing_unsorted() {
+            let options = SortOptions {
+                // Under the merge's set-aside: no sort can start.
+                pool: Arc::new(GreedyMemoryPool::new(1024)),
+                batch_bytes: 8 * 1024,
+            };
+            let session: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+            let sorted = sorted_rewrite_output(
+                context(Arc::clone(&session)),
+                input(),
+                Some(&crate::sort::tag_key_failures(&descending())),
+                2,
+                Some(&options),
+            );
+            let read_unsorted = AtomicBool::new(false);
+            let result = first_nonempty_sorted(sorted, || {
+                read_unsorted.store(true, Ordering::SeqCst);
+                sorted_rewrite_output(context(Arc::clone(&session)), input(), None, 2, None)
+            })
+            .await;
+            assert!(result.is_err(), "a refused sort fails");
+            assert!(
+                !read_unsorted.load(Ordering::SeqCst),
+                "nothing is written unsorted"
+            );
+        }
+
+        /// A key that fails to evaluate still writes the rows unsorted, in
+        /// the session's pool or in a pool of its own.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_failing_sort_key_writes_the_rows_unsorted() {
+            use datafusion::logical_expr::Operator;
+            use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+
+            // `n / 0` fails on every row.
+            let key = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("n", 0)),
+                Operator::Divide,
+                Arc::new(Literal::new(datafusion::scalar::ScalarValue::Int64(Some(
+                    0,
+                )))),
+            ));
+            let ordering = crate::sort::tag_key_failures(
+                &LexOrdering::new(vec![datafusion::physical_expr::PhysicalSortExpr::new(
+                    key,
+                    Default::default(),
+                )])
+                .unwrap(),
+            );
+            let session: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+            let own = SortOptions {
+                pool: Arc::new(GreedyMemoryPool::new(64 << 20)),
+                batch_bytes: 8 * 1024,
+            };
+            for sort in [None, Some(&own)] {
+                let sorted = sorted_rewrite_output(
+                    context(Arc::clone(&session)),
+                    input(),
+                    Some(&ordering),
+                    2,
+                    sort,
+                );
+                let output = first_nonempty_sorted(sorted, || {
+                    sorted_rewrite_output(context(Arc::clone(&session)), input(), None, 2, None)
+                })
+                .await
+                .unwrap()
+                .expect("rows");
+                let every: Vec<i64> = (0..(PARTITIONS * BATCHES * ROWS) as i64).collect();
+                assert_eq!(values(output).await, every, "in source order");
+            }
+        }
+
+        /// A key that fails only on a late row, after the sort in its own pool
+        /// has spilled, still writes the rows unsorted.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_key_failing_after_a_spill_writes_the_rows_unsorted() {
+            use datafusion::logical_expr::Operator;
+            use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+
+            let late = (PARTITIONS * BATCHES * ROWS - 100) as i64;
+            // `1 / (n - late)` fails at the row `late` only.
+            let key = Arc::new(BinaryExpr::new(
+                Arc::new(Literal::new(datafusion::scalar::ScalarValue::Int64(Some(
+                    1,
+                )))),
+                Operator::Divide,
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("n", 0)),
+                    Operator::Minus,
+                    Arc::new(Literal::new(datafusion::scalar::ScalarValue::Int64(Some(
+                        late,
+                    )))),
+                )),
+            ));
+            let ordering = crate::sort::tag_key_failures(
+                &LexOrdering::new(vec![datafusion::physical_expr::PhysicalSortExpr::new(
+                    key,
+                    Default::default(),
+                )])
+                .unwrap(),
+            );
+            let session: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+            let own = SortOptions {
+                pool: Arc::new(GreedyMemoryPool::new(128 * 1024)),
+                batch_bytes: 8 * 1024,
+            };
+            let sorted = sorted_rewrite_output(
+                context(Arc::clone(&session)),
+                input(),
+                Some(&ordering),
+                2,
+                Some(&own),
+            );
+            let output = first_nonempty_sorted(sorted, || {
+                sorted_rewrite_output(context(Arc::clone(&session)), input(), None, 2, None)
+            })
+            .await
+            .unwrap()
+            .expect("rows");
+            let every: Vec<i64> = (0..(PARTITIONS * BATCHES * ROWS) as i64).collect();
+            assert_eq!(values(output).await, every, "in source order");
+        }
+
+        /// An expression key over a table with a view column sorts in its own
+        /// small pool: the key is evaluated over the views and the views are
+        /// sorted in the offset layout, then come back as views.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_expression_key_sorts_view_columns_in_its_own_pool() {
+            use arrow::array::StringViewArray;
+            use datafusion::logical_expr::Operator;
+            use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("n", DataType::Int64, false),
+                Field::new("s", DataType::Utf8View, false),
+            ]));
+            let rows = 20_000i64;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..rows)),
+                    Arc::new(StringViewArray::from_iter_values(
+                        (0..rows).map(|n| format!("{n:0>64}")),
+                    )),
+                ],
+            )
+            .unwrap();
+            let partitions: Vec<Vec<RecordBatch>> = (0..4)
+                .map(|p| vec![batch.slice(p * 5_000, 5_000)])
+                .collect();
+            let input =
+                MemorySourceConfig::try_new_exec(&partitions, Arc::clone(&schema), None).unwrap();
+            // `-n`, an expression: descending `n`.
+            let key = Arc::new(BinaryExpr::new(
+                Arc::new(Literal::new(datafusion::scalar::ScalarValue::Int64(Some(
+                    0,
+                )))),
+                Operator::Minus,
+                Arc::new(Column::new("n", 0)),
+            ));
+            let ordering = crate::sort::tag_key_failures(
+                &LexOrdering::new(vec![datafusion::physical_expr::PhysicalSortExpr::new(
+                    key,
+                    Default::default(),
+                )])
+                .unwrap(),
+            );
+            let own = SortOptions {
+                pool: Arc::new(GreedyMemoryPool::new(512 * 1024)),
+                batch_bytes: 16 * 1024,
+            };
+            let output = sorted_rewrite_output(
+                context(Arc::new(GreedyMemoryPool::new(usize::MAX))),
+                input,
+                Some(&ordering),
+                2,
+                Some(&own),
+            )
+            .unwrap();
+            let batches: Vec<RecordBatch> = output.try_collect().await.unwrap();
+            assert_eq!(
+                batches[0].schema().field(1).data_type(),
+                &DataType::Utf8View
+            );
+            let got: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(got, (0..rows).rev().collect::<Vec<_>>());
+        }
+
         /// A merge that is not rowid-adjacent (and a delete rewrite) reads its
         /// sources through the same window as an adjacent one: at most
         /// `read_ahead + 1` open at once, sorted or not, rather than every
@@ -2394,6 +3093,7 @@ mod tests {
                         plan,
                         sorted.then_some(&ordering),
                         k,
+                        None,
                     )
                     .unwrap();
                     // `every` is the rows in source order, and sorted: unsorted,

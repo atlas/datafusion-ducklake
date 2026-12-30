@@ -61,13 +61,14 @@ sqlx = { version = "0.9", features = ["runtime-tokio"], optional = true }
 datafusion = "56"
 object_store = { version = "0.14.2", features = ["aws", "fs"] }
 bytes = "1"
-testcontainers = "0.23"
-testcontainers-modules = { version = "0.11", features = ["postgres", "mysql"] }
+testcontainers = "0.29"
+testcontainers-modules = { version = "0.16", features = ["postgres", "mysql"] }
 tempfile = "3.14"
 anyhow = "1.0"
 regex = "1"
 rstest = "0.26"
-aws-sdk-s3 = "1.75"
+# Without the default features, whose `rustls` is the legacy rustls 0.21 client.
+aws-sdk-s3 = { version = "1.75", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio"] }
 aws-credential-types = "1.2"
 sqllogictest = "0.23"
 # In-process S3 server for the object-store tests (tests/it/common/s3.rs):

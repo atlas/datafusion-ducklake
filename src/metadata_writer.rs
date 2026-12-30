@@ -1251,6 +1251,45 @@ pub(crate) fn log_migration_finished(
     );
 }
 
+/// Refuse a compaction of `table_id` unless every source is still a live data
+/// file and its live delete file is still the one the caller read its rows
+/// against, so a retired or deleted row can never be resurrected into an
+/// output. `live` holds the sources that are live data files of the table, and
+/// `live_deletes` the `(data_file_id, delete_file_id)` of their live delete
+/// files: each read in one query for all sources, so that the statements a
+/// commit runs do not grow with the files it compacts.
+pub(crate) fn check_compaction_sources(
+    table_id: i64,
+    base_snapshot: i64,
+    sources: &[CompactionSourceFile],
+    live: &[i64],
+    live_deletes: &[(i64, i64)],
+) -> Result<()> {
+    let live: std::collections::HashSet<i64> = live.iter().copied().collect();
+    let live_deletes: std::collections::HashMap<i64, i64> = live_deletes.iter().copied().collect();
+    for source in sources {
+        if !live.contains(&source.data_file_id) {
+            return Err(crate::DuckLakeError::Conflict(format!(
+                "compaction of table {table_id} could not commit: source data file {} is no \
+                 longer live (retired by a concurrent Replace/compaction since snapshot \
+                 {base_snapshot}). Re-open the catalog at the latest snapshot and re-plan.",
+                source.data_file_id
+            )));
+        }
+        let current = live_deletes.get(&source.data_file_id).copied();
+        if current != source.delete_file_id {
+            return Err(crate::DuckLakeError::Conflict(format!(
+                "compaction of table {table_id} could not commit: the live delete file of source \
+                 data file {} changed from {:?} to {current:?} since snapshot {base_snapshot} (a \
+                 concurrent DELETE/UPDATE). Re-open the catalog at the latest snapshot and \
+                 re-plan.",
+                source.data_file_id, source.delete_file_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The `changes_made` token official records for a compaction of `table_id`:
 /// `merge_adjacent` for `merge_adjacent_files`, whose sources are removed,
 /// `rewrite_delete` for `rewrite_data_files`, whose sources are retired.
@@ -5172,6 +5211,29 @@ pub struct MultiTableCommit {
     pub tables: Vec<CommitIds>,
 }
 
+/// A snapshot id drawn for one commit while the catalog is locked against
+/// every other commit to it, from
+/// [`MetadataWriter::reserve_commit_snapshot`]. The commit it makes is
+/// guaranteed that id, so a staged `DELETE` or `UPDATE` can date the deletions
+/// of the delete files it rewrites to it before committing.
+///
+/// Dropping it without committing rolls the reservation back and releases the
+/// lock; the drawn id is then skipped.
+pub trait ReservedCommitSnapshot: Send {
+    /// The id the commit takes.
+    fn snapshot_id(&self) -> i64;
+
+    /// [`MetadataWriter::commit_multi_table`] at [`Self::snapshot_id`], in the
+    /// transaction that holds the lock.
+    fn commit(
+        self: Box<Self>,
+        writes: &[StagedTableWrite],
+        commit_metadata: &SnapshotCommitMetadata,
+        expected_base_snapshot_id: Option<i64>,
+        fences: &CommitFences,
+    ) -> Result<MultiTableCommit>;
+}
+
 /// Result of a transactional write setup operation.
 #[derive(Debug)]
 pub struct WriteSetupResult {
@@ -5967,6 +6029,32 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
         Err(DuckLakeError::InvalidConfig(
             "multi-table writes are not supported by this metadata writer".to_string(),
         ))
+    }
+
+    /// Lock the catalog against other commits and draw the id the next commit
+    /// takes, for a staged commit whose rewritten delete files were refused
+    /// because another snapshot took the id they were dated to. The caller
+    /// writes them again dated to the reserved id and commits through the
+    /// reservation, so the retry cannot lose the id again. The lock is held
+    /// while the caller writes the files, so the caller reads no catalog
+    /// metadata through this writer in the meantime.
+    ///
+    /// Other commits to the catalog wait for the lock meanwhile, up to the
+    /// writer's lock timeout. A commit that waits for it blocks its thread. On
+    /// a multi-threaded runtime the worker is handed off first, so the uploads
+    /// go on; on a `current_thread` runtime one made by another task of the
+    /// same runtime also stops the uploads it waits for, until its lock
+    /// timeout fails it.
+    ///
+    /// This is not DuckLake behaviour: official retries without a lock (see
+    /// `PostgresMetadataWriter::with_reserved_retry_snapshots`, the only
+    /// writer that implements it, and only when opted in).
+    ///
+    /// Default: `None`. The commit then retries as official does: it waits,
+    /// then re-dates to [`Self::next_snapshot_id`], which another commit can
+    /// still take first.
+    fn reserve_commit_snapshot(&self) -> Result<Option<Box<dyn ReservedCommitSnapshot + '_>>> {
+        Ok(None)
     }
 
     /// Register a positional delete file for a single data file, superseding any

@@ -319,6 +319,13 @@ const SQL_CREATE_TABLE_CHANGE_INDEXES: [&str; 3] = [
         ON ducklake_delete_file (table_id, begin_snapshot, end_snapshot)",
 ];
 
+/// Every commit that deletes from or compacts a data file, and every flush of
+/// inlined deletions, finds the file's delete files by `data_file_id`;
+/// unindexed, each reads the delete files of every table in the catalog.
+const SQL_CREATE_DELETE_FILE_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_data_file
+    ON ducklake_delete_file (data_file_id)";
+
 /// The catalog tables official DuckDB inserts into by position, with their
 /// columns, keys and order as official has them. Schema and table ids default
 /// from an identity sequence, which a release before 0.10 takes them from,
@@ -1291,6 +1298,8 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
         }
     }
     create_missing(&mut tx, &SQL_CREATE_TABLE_CHANGE_INDEXES).await?;
+    // After its table, which the loop above creates.
+    create_missing(&mut tx, &[SQL_CREATE_DELETE_FILE_INDEX]).await?;
     // A catalog created elsewhere may have `changes_made` NOT NULL, but the
     // row is seeded NULL and filled in at commit.
     let changes_not_null: bool = sqlx::query_scalar(
@@ -1942,7 +1951,7 @@ async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Resu
     sqlx::query(
         "INSERT INTO ducklake_snapshot
              (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id)
-         SELECT $1, NOW(), $2, next_catalog_id, next_file_id
+         SELECT $1, clock_timestamp(), $2, next_catalog_id, next_file_id
          FROM (SELECT 1) AS one
          LEFT JOIN (SELECT next_catalog_id, next_file_id FROM ducklake_snapshot
                     ORDER BY snapshot_id DESC LIMIT 1) AS head ON TRUE",

@@ -113,6 +113,9 @@ official DuckLake**, which has one `version` and migrates from it when attached 
   release would read, write or clean up wrongly; an addition older releases can ignore, such
   as an index or a nullable column whose NULL keeps the old meaning, leaves it. It never goes
   down. Official has one `version` that must match exactly; it has no minimum.
+- Single-catalog layout version 6 adds the `ducklake_delete_file (data_file_id)` index on every
+  backend but DuckDB. The minimum version stays 3. `migrate` creates it, and on PostgreSQL blocks
+  writes to that table meanwhile; the entry on that index below says how to avoid it.
 - Single-catalog layout version 5 adds, on PostgreSQL, indexes of `ducklake_column`,
   `ducklake_data_file` and `ducklake_delete_file` by `(table_id, begin_snapshot, end_snapshot)`,
   which a table's changes are read by. The minimum version stays 3. `migrate` creates them.
@@ -146,7 +149,7 @@ official DuckLake**, which has one `version` and migrates from it when attached 
 - A PostgreSQL multicatalog store has one shape, DuckLake 1.1's, and records `version = 1.1` for
   the shared writer code; official still cannot attach it. It has no 1.0 form and no
   `migrate_to_ducklake_format`: `migrate_multicatalog_schema` converts a store an earlier release
-  created (multicatalog layout version 3, minimum 3), and declares `snapshot_time` and
+  created (multicatalog layout version 4, minimum 3), and declares `snapshot_time` and
   `schedule_start` `TIMESTAMPTZ`, keeping every instant. The migration runs in several
   transactions, under an advisory lock, and renames inlined-data columns in batches, since
   PostgreSQL's lock table is bounded, so it is resumable, not atomic: stop every reader and
@@ -747,9 +750,12 @@ option is read where its phase uses it, so an empty `delete_older_than` fails at
 cleanup phase. The merge and rewrite phases record `merge_adjacent:<id>` and
 `rewrite_delete:<id>` with no commit message, as official's do. Difference from
 official: they commit one snapshot per table, where official commits one for the
-whole phase. `rewrite_data_files` writes one file per rewritten file where official packs
-the surviving rows into fewer files up to `target_file_size`, so the rows match but the
-file layout differs (datafusion-contrib/datafusion-ducklake#377). On an encrypted
+whole phase. `rewrite_data_files` packs the surviving rows of the files it rewrites into
+files up to `target_file_size` by official's rule: files of one schema version and one
+partition together, each counted at its size times its live fraction. Difference from
+official: each group is written as one file, where official starts a new file once its
+output passes `target_file_size`, so rewriting a file larger than the target leaves one
+file here and several there. On an encrypted
 catalog `checkpoint` skips the phases that write Parquet (flush, merge, rewrite) and
 runs expiry and cleanup. Interval options parse as official parses them, with DuckDB's
 `Interval::FromString`: fractions (`'1.5 months'` is one month and 15 days), signed
@@ -1111,8 +1117,10 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   (`DELETE ... WHERE (k) IN (SELECT k FROM staged)`), `update_by_keys` gives each matched row its
   staged row's values, matched to the table's columns by name, and keeps its `rowid` (`MERGE ...
   WHEN MATCHED THEN UPDATE SET *`; of staged rows sharing a key, the last one's values win, as a
-  small `MERGE` source updates in source order, and the row counts once), and `upsert_by_keys`
-  deletes the matched rows and appends every staged row in one snapshot. Matches come from
+  small `MERGE` source updates in source order, and the row counts once), `upsert_by_keys`
+  deletes the matched rows and appends every staged row in one snapshot, and
+  `delete_keys_and_append` deletes the rows matching one staged batch of keys and appends
+  another of rows in one snapshot (`DELETE` then `INSERT` in one transaction). Matches come from
   Parquet files, pruned by the catalog statistics of the key columns and read `concurrency` files
   at a time, and from inlined rows. Deletions are recorded as a SQL `DELETE` records them, new
   rows inlined or written as a SQL `INSERT` or `UPDATE` writes them, and the commit runs the
@@ -1378,6 +1386,18 @@ catalog or stored in Parquet; each handles both as official DuckLake's SQL does.
   Both indexed columns are fixed-width deliberately — `partition_value` is
   unbounded text, and indexing it would put a value's length between a
   partitioned `INSERT` and success.
+
+- **`ducklake_delete_file` carries an index this crate creates, except on DuckDB.**
+  `idx_ducklake_delete_file_data_file (data_file_id)` finds a data file's delete files, which
+  every delete, compaction and flush of inlined deletions does before it commits. Schema bootstrap
+  adds it, and `migrate` adds it to an existing catalog (single-catalog layout version 6,
+  multicatalog 4, minimum still 3, so an older release at version 3 keeps reading and writing
+  the catalog). On PostgreSQL `migrate`
+  builds it inside its transaction and so blocks writes to the table until it commits; to avoid
+  that on a large catalog, create it first under the same name with `CREATE INDEX CONCURRENTLY`.
+  A DuckDB-file catalog has none: DuckDB refuses to rename a table with an index, or to drop or
+  retype its columns. Official creates none and reads a catalog with it as it is. With 500,000
+  delete files, PostgreSQL 16 took 15 ms to find one file's without the index and 0.06 ms with it.
 
 - **`ducklake_file_column_stats` carries indexes this crate creates on PostgreSQL.**
   `idx_file_column_stats_table_file_column (table_id, data_file_id, column_id)`

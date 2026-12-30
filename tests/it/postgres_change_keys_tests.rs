@@ -709,6 +709,11 @@ async fn a_merge_lists_nothing_and_earlier_snapshots_read_alike() {
     .execute(&pool)
     .await
     .unwrap();
+    // The file's id is made by a function that names the lake's tables without its schema.
+    let mut in_lake = LakePool::in_schema(pool.clone(), LAKE)
+        .acquire()
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO lake.ducklake_data_file
              (table_id, path, path_is_relative, file_size_bytes, footer_size, record_count,
@@ -723,7 +728,7 @@ async fn a_merge_lists_nothing_and_earlier_snapshots_read_alike() {
     .bind(file.record_count)
     .bind(first)
     .bind(second)
-    .execute(&pool)
+    .execute(&mut *in_lake)
     .await
     .unwrap();
 

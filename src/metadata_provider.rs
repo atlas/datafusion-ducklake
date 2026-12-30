@@ -3204,8 +3204,27 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// `None` when the table does not exist at `snapshot_id`.
     ///
     /// Snapshots that changed only other tables never move it, so it orders one table's
-    /// changes without counting the lake's. Rewriting files without changing rows, as
-    /// compaction does, still moves it.
+    /// changes without counting the lake's. Nor does one that only rewrote files, as
+    /// compaction does, forward or back, nor expiring snapshots: the change ledger, whose
+    /// entries outlive their snapshots, tells what the rows an expiry took told.
+    ///
+    /// Writing or deleting rows inlined in the catalog moves it as rows in files do, and
+    /// flushing them does not move it back.
+    ///
+    /// After an expiry it can name a later snapshot than before: that of a commit that wrote
+    /// to the table and added no row, since the ledger alone tells of those; and, where DuckDB
+    /// 1.3 to 1.5 expired the snapshots, one that did not change the table, since they deleted
+    /// the ledger's entries too and any of those may have. [`Self::list_table_changes`] has
+    /// no such snapshot to list, so the head can be later than its last. It names an earlier
+    /// one than before only where the snapshots from there on changed no row.
+    ///
+    /// This holds where a catalog's snapshots are numbered in the order they commit and
+    /// without gaps, as the single-catalog PostgreSQL layout's are, whose provider alone
+    /// answers; it refuses a store of several catalogs.
+    ///
+    /// While the catalog keeps every snapshot since the table's last change, none but the
+    /// table's own catalog rows are read, and the kept snapshots counted; the ledger is read
+    /// from that change on otherwise.
     fn get_table_head(&self, _table_id: i64, _snapshot_id: i64) -> Result<Option<i64>> {
         Err(DuckLakeError::Unsupported(
             "table heads are not supported by this backend".to_string(),
@@ -3215,9 +3234,12 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// Every snapshot after `after` (every snapshot when `None`) that changed table
     /// `table_id`, in snapshot order, each with its change-ledger entry: the one that
     /// created it, renamed it, changed a column of it or dropped it, added or removed data
-    /// or delete files, inserted or deleted inlined rows, flushed them or compacted its
-    /// files. A snapshot that only changed its sort or partition order, its comment or its
-    /// tags is not listed. A snapshot expired since is listed without its time or entry.
+    /// or delete files, inserted or deleted inlined rows, or flushed them. A snapshot that
+    /// only changed its sort or partition order, its comment or its tags is not listed, nor
+    /// one that only rewrote files, as compaction does, which does not move
+    /// [`Self::get_table_head`] either. A snapshot expired since is listed without its time;
+    /// where DuckDB 1.3 to 1.5 expired it, one that nothing in the catalog tells of any more
+    /// is not listed.
     ///
     /// It is one read of the catalog, of the change ledger from the table's creation on
     /// and after `after`, so a caller that noted a snapshot reads only those since.

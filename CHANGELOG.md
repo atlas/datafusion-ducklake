@@ -188,6 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MetadataProvider::get_table_head` stays where it is when files are merged or rewritten and when
+  snapshots expire; `list_table_changes` leaves out the snapshots that only rewrote files.
 - History reads now work through `CatalogReadMemo`, including `DuckLakeTable::changed_keys`;
   PostgreSQL history reads stay within an open consistent read.
 - A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites

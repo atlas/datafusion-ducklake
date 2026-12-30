@@ -77,7 +77,12 @@ pub const MULTICATALOG_LAYOUT_VERSION_KEY: &str = "datafusion_ducklake_multicata
 /// an index. An older release can ignore it, so [`MIN_VERSION`] stays 3.
 /// Upstream's release adds it as its version 4, a number this fork's catalogs
 /// had already recorded for the overlay tables.
-pub const LAYOUT_VERSION: u64 = 6;
+///
+/// Version 7 adds, on PostgreSQL, the `(table_id, end_snapshot)` and
+/// `(table_id, partial_max)` indexes of `ducklake_data_file` and
+/// `ducklake_delete_file`, and one of the change ledger's entries of inlined
+/// rows, that a table's latest change is read by. As with the others, [`MIN_VERSION`] stays 3.
+pub const LAYOUT_VERSION: u64 = 7;
 
 /// The multicatalog layout version this release writes. Version 2 adds the
 /// `(table_id, column_id)` file-statistics index (#403). Version 3 gives the

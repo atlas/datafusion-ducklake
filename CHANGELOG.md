@@ -122,10 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A compaction commit checks all its source files in two queries, not two per file, and on the
   PostgreSQL multicatalog layout schedules the files a merge removes in one insert. It holds the
   catalog's lock while it does both.
-- `ducklake_delete_file` is indexed by `data_file_id` (`idx_ducklake_delete_file_data_file`), except on
-  DuckDB. Single-catalog layout version 6, multicatalog 4 (minimum still 3): run `migrate` on every backend. On PostgreSQL it
-  blocks writes to that table while it indexes; create the index first with
-  `CREATE INDEX CONCURRENTLY` to avoid that.
+- `ducklake_delete_file` is indexed by `data_file_id`, except on DuckDB: run `migrate` on every
+  backend (single-catalog layout version 6, multicatalog 4; on PostgreSQL it blocks deletes).
 - `rewrite_data_files` packs the live rows of the files it rewrites into files up to a target size,
   as official does, rather than writing one file per rewritten file. Only files of one schema version
   and one partition are packed together. **Breaking:** `RewriteOptions` has a new field,
@@ -200,11 +198,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A provider bound to a `CatalogReadMemo` answers `snapshot_kept`, `first_snapshots_missing`,
-  `find_snapshot_committed_with`, `get_table_head`, `list_table_changes`,
-  `list_table_row_changes` and `snapshot_row_changes` instead of refusing them as `Unsupported`,
-  which failed `DuckLakeTable::changed_keys` on its tables. On PostgreSQL these run inside an
-  open consistent read, whose connection and snapshot they did not use.
+- History reads now work through `CatalogReadMemo`, including `DuckLakeTable::changed_keys`;
+  PostgreSQL history reads stay within an open consistent read.
 - A retried `DELETE`/`UPDATE` that rewrites delete files backs off before re-dating and rewrites
   them concurrently, as official does, so concurrent commits exhaust its retries far less. (#471)
 - PostgreSQL snapshots are stamped when they commit (`clock_timestamp()`), as official stamps them, so

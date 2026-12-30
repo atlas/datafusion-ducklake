@@ -1790,13 +1790,13 @@ impl StatsSqlDialect for PostgresStatsDialect {
         // locale-dependent range, and a locale that widened it would feed the
         // `CAST` a digit its input function rejects.
         let pattern = postgres_castable_pattern(target)?;
-        let shape = format!("({expr} COLLATE \"C\") ~ '{pattern}'");
+        let shape = format!(
+            "octet_length({expr}) <= {CASTABLE_BYTES} AND ({expr} COLLATE \"C\") ~ '{pattern}'"
+        );
         let guard = if self.soft_input_validation {
-            // Shape proves the text is one this crate could have written;
-            // `pg_input_is_valid` proves the value is in range. Neither is
-            // redundant: the shape rejects `NaN` and `0x10`, which the input
-            // function reads, and the input function rejects an overflowing
-            // 300-digit numeric, which the shape admits.
+            // The shape rejects `NaN` and `0x10`, which the input function
+            // reads; `pg_input_is_valid` is the server's own word that what is
+            // left casts.
             format!("{shape} AND pg_input_is_valid({expr}, '{target}')")
         } else {
             shape
@@ -1822,8 +1822,8 @@ impl StatsSqlDialect for PostgresStatsDialect {
     /// leading zero and the `-0` the pattern still admits. Together they accept
     /// exactly `0` and `-?[1-9][0-9]*`.
     ///
-    /// The pattern is deliberately unbounded where the statistics patterns above
-    /// carry `{1,255}`, and that is a cost decision: on a 409,600-row
+    /// The pattern is deliberately unbounded, as the statistics patterns above
+    /// are, and that is a cost decision: on a 409,600-row
     /// `ducklake_file_partition_value` the whole listing is **roughly nine times
     /// faster** with this than with the same test written
     /// `^(0|-?[1-9][0-9]{0,254})$` (6.8 ms against 63 ms on that fixture),
@@ -1888,21 +1888,31 @@ pub(crate) fn postgres_cast_type(data_type: &DataType) -> Option<&'static str> {
     })
 }
 
-/// A pattern that admits only text `CAST(... AS <target>)` is guaranteed to
-/// accept. Every server version runs it. `None` declines the type.
+/// The most bytes a stored bound may take and still be cast for a comparison;
+/// a longer one keeps its file.
+const CASTABLE_BYTES: usize = 255;
+
+/// A pattern that, of text no longer than [`CASTABLE_BYTES`], admits only what
+/// `CAST(... AS <target>)` is guaranteed to accept. Every server version runs
+/// it. `None` declines the type.
 ///
 /// Each pattern admits exactly the shapes [`crate::stats_encode`] (and DuckDB)
 /// write, and rejects forms PostgreSQL would accept (`+5`, `nan`, hex
 /// `numeric`, leading whitespace). A rejected stat yields `NULL` and the file
 /// is kept, so strictness costs only pruning, while one case too loose aborts
-/// the query. Digit counts are capped at 255, the largest repetition count
-/// PostgreSQL's regex engine accepts:
+/// the query.
 ///
-/// - `numeric`: at most 255 digits on either side of the point, far below the
-///   131072 at which input overflows.
+/// A pattern bounds no digit count: a repetition such as `{1,255}` costs
+/// PostgreSQL's regex engine 10 to 25 microseconds a value, 20 to 30 times the
+/// unbounded one, and a filtered listing tests two values of every live file.
+/// The text's length is tested beside it instead ([`CASTABLE_BYTES`]), which
+/// is what keeps a cast in range:
+///
+/// - `numeric`: far below the 131072 digits at which input overflows.
 /// - `double precision`: fixed-point within ±1e255 (and 1e-255 away from zero);
-///   scientific notation with one leading digit and a two-digit exponent. Larger
-///   magnitudes are declined rather than risk a `CAST` overflow. `inf` and
+///   scientific notation with one leading digit, not a zero, and a two-digit
+///   exponent. Other magnitudes are declined rather than risk a `CAST` out of
+///   range, which a mantissa of zeros could reach (`0.0…01e-99`). `inf` and
 ///   `-inf` are admitted, since stored bounds spell infinities that way;
 ///   [`crate::stats_filter`] never passes a non-finite constant.
 ///
@@ -1912,13 +1922,11 @@ pub(crate) fn postgres_cast_type(data_type: &DataType) -> Option<&'static str> {
 pub(crate) fn postgres_castable_pattern(target: &str) -> Option<&'static str> {
     Some(match target {
         "boolean" => r"^(true|false|1|0)$",
-        "numeric" => r"^-?[0-9]{1,255}(\.[0-9]{1,255})?$",
+        "numeric" => r"^-?[0-9]+(\.[0-9]+)?$",
         // `inf` is a value this crate writes and PostgreSQL orders correctly.
         // `nan` is not: it parses, and comparing against it prunes a file whose
         // other rows may well match.
-        "double precision" => {
-            r"^-?(inf|[0-9]{1,255}(\.[0-9]{1,255})?|[0-9](\.[0-9]{1,255})?e[-+][0-9]{1,2})$"
-        },
+        "double precision" => r"^-?(inf|[0-9]+(\.[0-9]+)?|[1-9](\.[0-9]+)?e[-+][0-9][0-9]?)$",
         _ => return None,
     })
 }
@@ -5441,10 +5449,10 @@ mod tests {
                      SELECT data_file_id, min_value, max_value, \
              CASE WHEN value_count = 0 AND null_count = 0 THEN NULL \
              ELSE value_count END AS value_count, \
-             CASE WHEN (min_value COLLATE \"C\") ~ '^-?[0-9]{1,255}(\\.[0-9]{1,255})?$' \
+             CASE WHEN octet_length(min_value) <= 255 AND (min_value COLLATE \"C\") ~ '^-?[0-9]+(\\.[0-9]+)?$' \
              AND pg_input_is_valid(min_value, 'numeric') \
              THEN CAST(min_value AS numeric) END AS min_value_1, \
-             CASE WHEN (max_value COLLATE \"C\") ~ '^-?[0-9]{1,255}(\\.[0-9]{1,255})?$' \
+             CASE WHEN octet_length(max_value) <= 255 AND (max_value COLLATE \"C\") ~ '^-?[0-9]+(\\.[0-9]+)?$' \
              AND pg_input_is_valid(max_value, 'numeric') \
              THEN CAST(max_value AS numeric) END AS max_value_1
                      FROM ducklake_file_column_stats
@@ -5537,8 +5545,8 @@ mod tests {
         .expect("filter splices");
         assert!(
             spliced.with_prefix.contains(
-                "CASE WHEN (max_value COLLATE \"C\") ~ \
-                 '^-?[0-9]{1,255}(\\.[0-9]{1,255})?$' \
+                "CASE WHEN octet_length(max_value) <= 255 AND (max_value COLLATE \"C\") ~ \
+                 '^-?[0-9]+(\\.[0-9]+)?$' \
                  THEN CAST(max_value AS numeric) END AS max_value_1"
             ),
             "unexpected CTE:\n{}",

@@ -1520,10 +1520,12 @@ fn fixture_filter(predicate: Arc<dyn PhysicalExpr>) -> StatsFilter {
             DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
             true,
         ),
+        Field::new("f", DataType::Float64, true),
     ]);
     let columns = [
         DuckLakeTableColumn::new(7, "a".to_string(), "int32".to_string(), true),
         DuckLakeTableColumn::new(9, "t".to_string(), "timestamp".to_string(), true),
+        DuckLakeTableColumn::new(11, "f".to_string(), "float64".to_string(), true),
     ];
     lower_predicate(&predicate, &schema, &columns).expect("predicate lowers")
 }
@@ -1646,6 +1648,104 @@ async fn test_file_listing_filter_keeps_a_file_with_a_malformed_min_value() {
         "file 3's unreadable bounds prove nothing, so it must be kept: {:?}",
         listed_ids(&filtered)
     );
+}
+
+/// The files of the fixture's table that `filter` leaves. In a consistent read, where a query
+/// that fails fails the listing: outside one it is asked again without the filter.
+fn filtered_page(
+    provider: &PostgresMetadataProvider,
+    filter: &StatsFilter,
+) -> Vec<datafusion_ducklake::metadata_provider::DuckLakeFileMetadata> {
+    let read = provider.begin_consistent_read().unwrap().unwrap();
+    let page = read
+        .provider()
+        .get_table_file_metadata_page_filtered(1, 1, None, 4096, Some(filter))
+        .expect("the filtered query does not fail");
+    read.end().unwrap();
+    page
+}
+
+/// A bound of digits alone can still be one a cast refuses: 200,000 of them overflow
+/// `numeric`. A server that cannot say so before casting is asked for its length first, so
+/// the listing neither fails nor drops the file.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn test_file_listing_filter_keeps_a_file_whose_bound_overflows() {
+    for (provider, _container) in
+        [filter_fixture_provider().await.unwrap(), filter_fixture_provider_pg16().await.unwrap()]
+    {
+        sqlx::query(
+            "UPDATE ducklake_file_column_stats SET min_value = repeat('9', 200000)
+             WHERE data_file_id = 2 AND column_id = 7",
+        )
+        .execute(provider.pool.pool())
+        .await
+        .unwrap();
+        let bare: Result<i64, sqlx::Error> = sqlx::query_scalar(
+            "SELECT count(*) FROM ducklake_file_column_stats
+             WHERE data_file_id = 2 AND column_id = 7 AND CAST(min_value AS numeric) > 0",
+        )
+        .fetch_one(provider.pool.pool())
+        .await;
+        assert!(bare.is_err(), "the bound must be one a plain CAST refuses");
+
+        let filtered = filtered_page(&provider, &int_range_filter());
+        assert_eq!(listed_ids(&filtered), vec![1, 2, 3, 4, 5]);
+    }
+}
+
+/// A bound is compared up to 255 characters and not past them, whatever it is of: a longer
+/// one keeps its file, and so does one shorter that a cast refuses. The bounds here are of a
+/// file no row of which matches, so one compared drops the file.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn test_file_listing_filter_compares_bounds_of_up_to_255_characters() {
+    let below_ten = |name: &str, index: usize, ten: Arc<dyn PhysicalExpr>| {
+        let column = Arc::new(PhysColumn::new(name, index)) as Arc<dyn PhysicalExpr>;
+        fixture_filter(Arc::new(BinaryExpr::new(column, Operator::Lt, ten)))
+    };
+    let int = (7, below_ten("a", 0, lit(10i32)));
+    let double = (11, below_ten("f", 2, lit(10f64)));
+    let zeros = |count: usize| "0".repeat(count);
+    let cases = [
+        (&int, format!("100.{}", zeros(251)), true),
+        (&int, format!("100.{}", zeros(252)), false),
+        (&int, format!("1{}", zeros(254)), true),
+        (&int, format!("1{}", zeros(255)), false),
+        (&double, format!("1{}", zeros(254)), true),
+        (&double, format!("1{}", zeros(255)), false),
+        (&double, format!("1.{}e+99", zeros(249)), true),
+        (&double, format!("1.{}e+99", zeros(250)), false),
+        // More and less than a double holds, which its cast refuses.
+        (&double, format!("1{}", zeros(400)), false),
+        (&double, format!("0.{}1e-99", zeros(248)), false),
+    ];
+    for (provider, _container) in
+        [filter_fixture_provider().await.unwrap(), filter_fixture_provider_pg16().await.unwrap()]
+    {
+        for ((column, filter), bound, compared) in &cases {
+            sqlx::query(
+                "WITH gone AS (DELETE FROM ducklake_file_column_stats
+                               WHERE data_file_id = 2 AND column_id = $1)
+                 INSERT INTO ducklake_file_column_stats
+                     (data_file_id, table_id, column_id, value_count, null_count,
+                      min_value, max_value, contains_nan)
+                 VALUES (2, 1, $1, 100, 0, $2, $2, false)",
+            )
+            .bind(column)
+            .bind(bound)
+            .execute(provider.pool.pool())
+            .await
+            .unwrap();
+            let filtered = filtered_page(&provider, filter);
+            assert_eq!(
+                !listed_ids(&filtered).contains(&2),
+                *compared,
+                "{bound} of {} characters",
+                bound.len()
+            );
+        }
+    }
 }
 
 /// The filter is applied inside the query, ahead of `LIMIT`, so the keyset

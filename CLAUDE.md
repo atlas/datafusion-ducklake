@@ -74,6 +74,9 @@ The codebase follows a layered architecture with clear separation of concerns:
      default without notice. A unit test checks this
    - `delete_memo.rs`: `DuckLakeReadOptions` (opt-in) lets a table keep the delete positions its scans read.
      A delete file never changes after it is written, so this memo needs no catalog check
+   - `small_files.rs`: `SmallFileReads` (opt-in, a session config extension) reads a scan's next small
+     files ahead, within one bound shared by every session holding it. A new scan of many files takes
+     its reader factory from `reader_factory_over`, in the order it reads them
    - `table_functions.rs`: `ducklake_snapshots()`, `ducklake_table_info()`, `ducklake_list_files()`, `ducklake_table_changes()`, `ducklake_table_deletions()`, `ducklake_table_insertions()`; registered via `register_ducklake_functions()`
    - `row_id.rs`: DuckLake row lineage (`rowid` virtual column), opt-in via `DuckLakeCatalog::with_row_lineage(true)`
    - `encryption.rs`: Parquet Modular Encryption (PME) reads (feature `encryption`)

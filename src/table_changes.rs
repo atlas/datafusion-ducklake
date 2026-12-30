@@ -28,7 +28,9 @@ use datafusion::catalog::Session;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{JoinType, NullEquality, Result as DataFusionResult};
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfigBuilder, ParquetFileReaderFactory, ParquetSource,
+};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::datasource::{TableProvider, TableType};
@@ -59,6 +61,7 @@ use crate::metadata_provider::{
 };
 use crate::path_resolver::resolve_path;
 use crate::row_id::positional_table_schema_reserving;
+use crate::small_files::{fetch_footers, reader_factory_over};
 use crate::table::{
     ParquetFileLayout, cached_parquet_reader_factory, metadata_size_hint, session_parquet_source,
     validated_file_size,
@@ -713,6 +716,41 @@ impl TableChangesTable {
         .await
     }
 
+    /// Have the footers of `data_files` in the session's cache, where it reads
+    /// small files ahead (see [`crate::small_files`]).
+    async fn fetch_footers(
+        &self,
+        state: &dyn Session,
+        data_files: &[DataFileChange],
+    ) -> DataFusionResult<()> {
+        let mut footers = Vec::with_capacity(data_files.len());
+        for file in data_files {
+            let path = resolve_path(&self.table_path, &file.path, file.path_is_relative)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            footers.push((path, Some(file.file_size_bytes), file.footer_size));
+        }
+        fetch_footers(state, &self.object_store_url, footers).await
+    }
+
+    /// The data file as a scan reads it, with its footer's size where the
+    /// catalog has it.
+    fn partitioned_file(&self, data_file: &DataFileChange) -> DataFusionResult<PartitionedFile> {
+        let resolved = resolve_path(
+            &self.table_path,
+            &data_file.path,
+            data_file.path_is_relative,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let file = PartitionedFile::new(
+            &resolved,
+            validated_file_size(data_file.file_size_bytes, &resolved)?,
+        );
+        Ok(match metadata_size_hint(data_file.footer_size) {
+            Some(hint) => file.with_metadata_size_hint(hint),
+            None => file,
+        })
+    }
+
     /// The schema to scan one data file's table columns with: the file's own
     /// field-id-resolved read schema, or the catalog schema when there is no
     /// layout (an encrypted file).
@@ -739,22 +777,7 @@ impl TableChangesTable {
             Some(predicate) => parquet_source.with_predicate(predicate),
             None => parquet_source,
         };
-        // Resolve file path
-        let resolved_path = resolve_path(
-            &self.table_path,
-            &data_file.path,
-            data_file.path_is_relative,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-
-        // Create PartitionedFile with footer size hint if available
-        let mut pf = PartitionedFile::new(
-            &resolved_path,
-            validated_file_size(data_file.file_size_bytes, &resolved_path)?,
-        );
-        if let Some(hint) = metadata_size_hint(data_file.footer_size) {
-            pf = pf.with_metadata_size_hint(hint);
-        }
+        let pf = self.partitioned_file(data_file)?;
 
         // Determine what to read from Parquet
         let parquet_projection = if proj_info.table_indices.is_empty() {
@@ -880,6 +903,8 @@ impl TableChangesTable {
     fn insert_source(
         &self,
         state: &dyn Session,
+        reader_factory: Arc<dyn ParquetFileReaderFactory>,
+        pf: PartitionedFile,
         data_file: &DataFileChange,
         layout: &ParquetFileLayout,
         resolve_rowid: bool,
@@ -887,20 +912,6 @@ impl TableChangesTable {
         rewrites: &BTreeSet<i64>,
         feed_filter: Option<&FeedFilter>,
     ) -> DataFusionResult<InsertSource> {
-        let reader_factory = cached_parquet_reader_factory(state, self.object_store_url.as_ref())?;
-        let resolved = resolve_path(
-            &self.table_path,
-            &data_file.path,
-            data_file.path_is_relative,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let mut pf = PartitionedFile::new(
-            &resolved,
-            validated_file_size(data_file.file_size_bytes, &resolved)?,
-        );
-        if let Some(hint) = metadata_size_hint(data_file.footer_size) {
-            pf = pf.with_metadata_size_hint(hint);
-        }
         // The per-row snapshot column is read only for partial (merged) files.
         let snapshot_name = if data_file.partial_max.is_some() {
             layout.embedded_snapshot_parquet_name.clone()
@@ -1200,14 +1211,31 @@ impl TableChangesTable {
             if files.is_empty() {
                 return Ok(None);
             }
+            let read = files
+                .iter()
+                .map(|(df, _)| self.partitioned_file(df))
+                .collect::<DataFusionResult<Vec<_>>>()?;
+            let reader_factory =
+                reader_factory_over(state, &self.object_store_url, &read, None, false)?;
             let sources = files
                 .iter()
-                .map(|(df, layout)| {
+                .zip(read)
+                .map(|((df, layout), file)| {
                     // A partial file's rows carry REAL rowids into the update
                     // correlation, so rowid is resolved for them even when it
                     // is not projected.
                     let resolve = resolve_rowid || df.partial_max.is_some();
-                    self.insert_source(state, df, layout, resolve, table_indices, rewrites, filter)
+                    self.insert_source(
+                        state,
+                        Arc::clone(&reader_factory),
+                        file,
+                        df,
+                        layout,
+                        resolve,
+                        table_indices,
+                        rewrites,
+                        filter,
+                    )
                 })
                 .collect::<DataFusionResult<Vec<_>>>()?;
             Ok(Some(Arc::new(InsertedRowsExec::new(
@@ -1494,6 +1522,7 @@ impl TableProvider for TableChangesTable {
             || !inlined.is_empty())
             && !any_encrypted
         {
+            self.fetch_footers(state, &data_files).await?;
             let mut layouts: Vec<Arc<ParquetFileLayout>> = Vec::with_capacity(data_files.len());
             for data_file in &data_files {
                 layouts.push(
@@ -1561,6 +1590,9 @@ impl TableProvider for TableChangesTable {
         // catalog, whose footers this path cannot read (the query has already
         // been refused above if that table's columns evolved).
         let mut execs: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(data_files.len());
+        if !any_encrypted {
+            self.fetch_footers(state, &data_files).await?;
+        }
         for data_file in &data_files {
             let layout = if any_encrypted {
                 None

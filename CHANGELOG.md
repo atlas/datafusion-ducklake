@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SmallFileReads`, given to a session with `SessionConfig::with_extension`, fetches the next small
+  files of a scan or a change feed while it reads one, within one limit for every such session.
 - `LakePool::connect_for_locks`: a pool for tables' locks whose connections have the server drop
   them, and their locks, about 30 seconds after their machine died (TCP keepalives and
   `tcp_user_timeout`).

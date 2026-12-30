@@ -1059,9 +1059,10 @@ async fn sqlite_legacy_inlined_floats_convert_beside_a_rowid_column() {
 }
 
 /// Converting an earlier release's inlined table takes nothing from the
-/// catalog as SQL: a declared column type and an index's stored SQL that would
-/// run statements are neither interpolated nor replayed. `FLOAT` columns are
-/// converted as `DOUBLE` ones are.
+/// catalog as SQL: a declared column type that would run statements is not
+/// interpolated. SQLite refuses a catalog whose index's stored SQL holds a
+/// second statement, which never runs. `FLOAT` columns are converted as
+/// `DOUBLE` ones are.
 #[cfg(feature = "write-sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_legacy_inlined_table_rebuild_runs_no_catalog_sql() {
@@ -1120,31 +1121,14 @@ async fn sqlite_legacy_inlined_table_rebuild_runs_no_catalog_sql() {
             .unwrap();
     }
     tx.commit().await.unwrap();
-    // An index whose stored SQL runs a second statement when replayed.
-    let mut connection = pool.acquire().await.unwrap();
-    for statement in [
-        "PRAGMA writable_schema = ON".to_string(),
-        format!(
-            "UPDATE sqlite_master SET sql = 'CREATE INDEX evil ON \"{name}\"(d); \
-             CREATE TABLE pwned2(a)' WHERE type = 'index' AND name = 'evil'"
-        ),
-        "PRAGMA writable_schema = OFF".to_string(),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&mut *connection)
-            .await
-            .unwrap();
-    }
-    drop(connection);
     pool.close().await;
 
     crate_sql(&side, &insert_only(&[1, 4])).await.unwrap();
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-    let pwned: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name IN ('pwned', 'pwned2')")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let pwned: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name = 'pwned'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(pwned, 0, "no statement from the catalog ran");
     let declared = sqlx::query_as::<_, (String, String)>(
         "SELECT name, type FROM pragma_table_info(?) WHERE name IN ('d', 'f') ORDER BY name",
@@ -1163,6 +1147,42 @@ async fn sqlite_legacy_inlined_table_rebuild_runs_no_catalog_sql() {
         crate_answers(&side).await.remove(0),
         vec!["1,nan,nan", "2,inf,inf", "4,-0.0,-0.0", "5,1.5,1.5"],
     );
+
+    // An index whose stored SQL would run a second statement when replayed.
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    for statement in [
+        "DROP INDEX IF EXISTS evil".to_string(),
+        format!("CREATE INDEX evil ON \"{name}\"(d)"),
+        "PRAGMA writable_schema = ON".to_string(),
+        format!(
+            "UPDATE sqlite_master SET sql = 'CREATE INDEX evil ON \"{name}\"(d); \
+             CREATE TABLE pwned2(a)' WHERE type = 'index' AND name = 'evil'"
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+    drop(connection);
+    pool.close().await;
+
+    let opened = SqliteMetadataWriter::new(&url).await.map(|_| ());
+    // `writable_schema` lets this connection read the schema SQLite refuses.
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    sqlx::query("PRAGMA writable_schema = ON")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let pwned: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name = 'pwned2'")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    let error = opened.unwrap_err().to_string();
+    assert!(error.contains("malformed database schema"), "{error}");
+    assert_eq!(pwned, 0, "the index's second statement never ran");
 }
 
 /// Dates before the year 1000 and after 9999 (BC ones among them) and

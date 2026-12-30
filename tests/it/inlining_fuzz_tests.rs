@@ -877,10 +877,6 @@ enum Kind {
 }
 
 impl Kind {
-    fn mutations(self) -> bool {
-        self != Kind::PostgresSingle
-    }
-
     fn maintenance(self) -> bool {
         self != Kind::PostgresSingle
     }
@@ -975,7 +971,7 @@ fn generate(seed: u64, kind: Kind) -> History {
                     .collect();
                 Step::Insert(rows)
             },
-            35..=46 if kind.mutations() => {
+            35..=46 => {
                 let column = rng.pick(&columns).clone();
                 Step::Update {
                     value: value_for(&mut rng, &column, &partition_key, &mut held_long),
@@ -984,7 +980,7 @@ fn generate(seed: u64, kind: Kind) -> History {
                     pred: gen_pred(&mut rng, next_id, &columns),
                 }
             },
-            47..=56 if kind.mutations() => {
+            47..=56 => {
                 Step::Delete((!rng.chance(10)).then(|| gen_pred(&mut rng, next_id, &columns)))
             },
             57..=60 => Step::Flush,
@@ -3730,9 +3726,8 @@ impl Run<'_> {
     /// and earlier snapshots must still read what they read. Columns added
     /// and widened since the mark are carried across; a window that dropped a
     /// column live at the mark or changed the partition spec is refused with
-    /// `Unsupported`, as is any restore on a backend that stages no row
-    /// mutation. On DuckDB, official reads the head as its rows at the mark in
-    /// the current columns.
+    /// `Unsupported`. On DuckDB, official reads the head as its rows at the
+    /// mark in the current columns.
     #[cfg(feature = "restore")]
     async fn check_restore(&mut self) -> Result<(), Mismatch> {
         let steps = self.history.steps.len();
@@ -3761,20 +3756,6 @@ impl Run<'_> {
         };
         let select = |columns: &[Col]| format!("SELECT rowid, {} FROM lake.main.t", list(columns));
         let at_mark = self.history.columns_at(at);
-
-        if !self.lake.kind.mutations() {
-            let (ctx, table) = self.lake.table().await;
-            return match Box::pin(table.restore_rows_to(&ctx.state(), mark)).await {
-                Err(datafusion_ducklake::DuckLakeError::Unsupported(_)) => {
-                    self.ran("restore refused");
-                    Ok(())
-                },
-                other => Err(failed(
-                    "",
-                    format!("a restore on a writer that stages no row mutation: {other:?}"),
-                )),
-            };
-        }
 
         // More writes past the history, this crate's only.
         let extended = self.extend_for_restore(&at_mark);

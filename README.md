@@ -431,7 +431,7 @@ A few highlights worth knowing up front:
   rows (default `10`, as in official DuckLake), through SQL and `DuckLakeTableWriter` alike,
   and `UPDATE` and `DELETE` inline small changes as official does. The single-catalog
   PostgreSQL writer does not inline: its SQL writes and staged write transactions go to
-  Parquet, and it supports neither `UPDATE` nor `DELETE`.
+  Parquet.
   Row-lineage scans and change feeds include inlined rows — see COMPATIBILITY.md.
 - Schema evolution: recursive `list`/`struct`/`map` columns, literal column defaults, and
   per-file `map_by_name` name mappings are honoured across scans, writes, and change feeds.

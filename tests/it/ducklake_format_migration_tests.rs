@@ -3226,9 +3226,36 @@ fn catalog_columns(connection: &duckdb::Connection, schema: &str) -> Vec<String>
         .unwrap()
 }
 
+/// The columns of the overlay tables, which layout version 4 adds beside
+/// official's tables on PostgreSQL (see COMPATIBILITY.md), as
+/// [`catalog_columns`] lists them.
+const OVERLAY_COLUMNS: [&str; 20] = [
+    "ducklake_overlay.overlay_table_id BIGINT",
+    "ducklake_overlay.underlay_table_id BIGINT",
+    "ducklake_overlay.base_snapshot BIGINT",
+    "ducklake_overlay.begin_snapshot BIGINT",
+    "ducklake_overlay.end_snapshot BIGINT",
+    "ducklake_overlay_delete_file.delete_file_id BIGINT",
+    "ducklake_overlay_delete_file.overlay_table_id BIGINT",
+    "ducklake_overlay_delete_file.data_file_id BIGINT",
+    "ducklake_overlay_delete_file.path VARCHAR",
+    "ducklake_overlay_delete_file.path_is_relative BOOLEAN",
+    "ducklake_overlay_delete_file.file_size_bytes BIGINT",
+    "ducklake_overlay_delete_file.footer_size BIGINT",
+    "ducklake_overlay_delete_file.delete_count BIGINT",
+    "ducklake_overlay_delete_file.begin_snapshot BIGINT",
+    "ducklake_overlay_delete_file.end_snapshot BIGINT",
+    "ducklake_overlay_inlined_delete.overlay_table_id BIGINT",
+    "ducklake_overlay_inlined_delete.data_file_id BIGINT",
+    "ducklake_overlay_inlined_delete.row_id BIGINT",
+    "ducklake_overlay_inlined_delete.begin_snapshot BIGINT",
+    "ducklake_overlay_inlined_delete.end_snapshot BIGINT",
+];
+
 /// A catalog the crate creates in a DuckLake format has the tables, columns
 /// and column types of the catalog official DuckDB creates in that format on
-/// the same backend, and records the same `version`. Official and the crate
+/// the same backend, and on PostgreSQL [`OVERLAY_COLUMNS`] beside them and
+/// nothing else, and records the same `version`. Official and the crate
 /// then write it in turn and read the same rows, and it keeps its format.
 async fn a_new_catalog_has_the_shape_official_creates(kind: Kind, format: DuckLakeFormat) {
     let store = Store::start(kind).await;
@@ -3325,11 +3352,19 @@ async fn a_new_catalog_has_the_shape_official_creates(kind: Kind, format: DuckLa
         None => duckdb::Connection::open(&scanned).unwrap(),
         Some(extension) => open_scanned(extension, &scanned),
     };
+    let (overlay, columns): (Vec<_>, Vec<_>) = catalog_columns(&store.metadata(), crate_schema)
+        .into_iter()
+        .partition(|column| column.starts_with("ducklake_overlay"));
     assert_eq!(
-        catalog_columns(&store.metadata(), crate_schema),
+        columns,
         catalog_columns(&official, schema),
         "{kind:?} {format}"
     );
+    let expected_overlay: &[&str] = match store.scanner() {
+        Some("postgres") => &OVERLAY_COLUMNS,
+        _ => &[],
+    };
+    assert_eq!(overlay, expected_overlay, "{kind:?} {format}");
     let official_version: String = official
         .query_row(
             &format!("SELECT value FROM {schema}.ducklake_metadata WHERE key = 'version'"),

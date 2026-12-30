@@ -52,13 +52,13 @@
 //!
 //! The table must have been opened at the head of a writable catalog
 //! ([`DuckLakeCatalog::with_writer`](crate::DuckLakeCatalog::with_writer)), on
-//! a writer that stages row mutations (SQLite, DuckDB, MySQL and multi-catalog
-//! PostgreSQL; single-catalog PostgreSQL refuses with
-//! [`DuckLakeError::Unsupported`], as it refuses `UPDATE` and `DELETE`). The
-//! commit is based on the table's snapshot, and any commit to the table since
-//! that snapshot (one the change ledger names it in) aborts it with
-//! [`DuckLakeError::Conflict`], so the rows it leaves are the mark's. A
-//! PostgreSQL commit guard approves it as it approves any other commit.
+//! a writer that stages row mutations (SQLite, DuckDB, MySQL and both
+//! PostgreSQL writers), else it is refused with
+//! [`DuckLakeError::Unsupported`]. The commit is based on the table's
+//! snapshot, and any commit to the table since that snapshot (one the change
+//! ledger names it in) aborts it with [`DuckLakeError::Conflict`], so the rows
+//! it leaves are the mark's. A PostgreSQL commit guard approves it as it
+//! approves any other commit.
 //!
 //! # Cost
 //!
@@ -198,7 +198,7 @@ impl DuckLakeTable {
     ///   catalog: it has expired (or was never one of this catalog's), so the
     ///   rows it read may be gone;
     /// - [`DuckLakeError::Unsupported`] when the writer does not stage row
-    ///   mutations (single-catalog PostgreSQL), the table's columns changed
+    ///   mutations, the table's columns changed
     ///   since `snapshot` other than by added columns and lossless widenings
     ///   (see [Column changes](crate::restore#column-changes)), or its
     ///   partition spec changed since `snapshot`;

@@ -2749,6 +2749,335 @@ impl std::ops::DerefMut for OneSnapshot<'_> {
     }
 }
 
+/// Matches the change-ledger entry of a snapshot that rewrote files, one table's or
+/// several's, and did nothing else, so that it changed no row.
+const UPKEEP_ENTRY: &str = "'^((merge_adjacent|rewrite_delete|compacted_table):[0-9]+(,|$))+$'";
+
+/// The ledger's words for rows added to a table's files and deleted from them.
+const FILE_ROWS_CHANGED: [&str; 2] = ["inserted_into_table", "deleted_from_table"];
+
+/// Those, and for rows kept in the catalog, which a flush moves into a file under the
+/// snapshot that wrote them.
+const ROWS_CHANGED: [&str; 4] =
+    ["inserted_into_table", "deleted_from_table", "inlined_insert", "inlined_delete"];
+
+/// What the catalog rows of table `$1`, live at `$3`, tell of its changes up to `$2`, as a
+/// query of one row, or of none where it is not live there: the latest snapshot that changed
+/// it, whether that one rewrote files alone ([`UPKEEP_ENTRY`]), the first snapshot of the
+/// files changed on both sides of `$2`, if any, the catalog's latest snapshot, and the tables
+/// that hold its inlined rows ([`InlinedTables`]) where the catalog registers them (`inlined`).
+///
+/// Every row begins, and may end, at a snapshot that changed the table, and a file whose
+/// rows several snapshots wrote or deleted (`partial_max`, which a catalog may lack: `dated`)
+/// was last changed at the latest of them: a merge leaves the snapshots it merged there and
+/// nowhere else. Which lie between a file's first and latest only the change ledger tells.
+///
+/// Each is the first entry of an index of its own, however many files the table has had
+/// (`SQL_CREATE_TABLE_CHANGE_INDEXES`).
+fn sql_table_told(dated: bool, inlined: bool) -> String {
+    let files = ["ducklake_data_file", "ducklake_delete_file"];
+    let mut latest = Vec::new();
+    for table in ["ducklake_table", "ducklake_column"].iter().chain(&files) {
+        for column in ["begin_snapshot", "end_snapshot", "partial_max"] {
+            if column == "partial_max" && !(dated && files.contains(table)) {
+                continue;
+            }
+            latest.push(format!(
+                "(SELECT {column} FROM {table} WHERE table_id = $1 AND {column} <= $2
+                  ORDER BY {column} DESC LIMIT 1)"
+            ));
+        }
+    }
+    let across = files.map(|table| match dated {
+        // `OFFSET 0` has the few files still dated past `$2` found first, by their index,
+        // and not every file by its beginning.
+        true => format!(
+            "(SELECT MIN(begin_snapshot) FROM (
+                  SELECT begin_snapshot FROM {table}
+                  WHERE table_id = $1 AND partial_max > $2 OFFSET 0
+              ) AS past WHERE begin_snapshot <= $2)"
+        ),
+        false => "NULL::BIGINT".to_string(),
+    });
+    // DuckLake 1.1 gave the snapshots' columns a prefix.
+    let registered = [true, false].map(|prefixed| match inlined {
+        true => format!(
+            "ARRAY(SELECT rows.table_name::TEXT FROM ducklake_inlined_data_tables AS rows
+                   WHERE rows.table_id = $1 AND EXISTS (
+                       SELECT 1 FROM pg_attribute
+                       WHERE attrelid = to_regclass(quote_ident(rows.table_name))
+                         AND attname = '{}'))",
+            InlinedTables::begin(prefixed)
+        ),
+        false => "ARRAY[]::TEXT[]".to_string(),
+    });
+    format!(
+        "SELECT told.at,
+                COALESCE((SELECT changes_made FROM ducklake_snapshot_changes
+                          WHERE snapshot_id = told.at LIMIT 1) ~ {UPKEEP_ENTRY}, FALSE),
+                LEAST({}),
+                (SELECT MAX(snapshot_id) FROM ducklake_snapshot),
+                {},
+                to_regclass('ducklake_inlined_delete_' || $1) IS NOT NULL,
+                to_regclass('ducklake_catalog') IS NOT NULL
+         FROM (SELECT GREATEST({}) AS at) AS told
+         WHERE EXISTS (
+             SELECT 1 FROM ducklake_table
+             WHERE table_id = $1 AND begin_snapshot <= $3
+               AND (end_snapshot IS NULL OR end_snapshot > $3)
+         )",
+        across.join(", "),
+        registered.join(", "),
+        latest.join(", "),
+    )
+}
+
+/// What [`sql_table_told`] answers.
+type Told = (
+    Option<i64>,
+    bool,
+    Option<i64>,
+    Option<i64>,
+    Vec<String>,
+    Vec<String>,
+    bool,
+    bool,
+);
+
+/// The tables that hold rows of one table kept in the catalog, and deletions of its files'
+/// rows kept there.
+struct InlinedTables {
+    /// Those whose snapshots' columns have DuckLake 1.1's prefix, and those before it.
+    rows: [Vec<String>; 2],
+    deletes: Option<String>,
+}
+
+impl InlinedTables {
+    fn begin(prefixed: bool) -> &'static str {
+        match prefixed {
+            true => "_ducklake_begin_snapshot",
+            false => "begin_snapshot",
+        }
+    }
+
+    /// The latest snapshot up to `$1` that wrote or deleted one of them, and the catalog's
+    /// latest one, as a query; `None` where there are no such tables.
+    fn sql_latest(&self) -> Option<String> {
+        let mut latest = Vec::new();
+        for (names, prefixed) in self.rows.iter().zip([true, false]) {
+            let begin = Self::begin(prefixed);
+            for name in names.iter().filter(|name| is_inlined_data_table(name)) {
+                for column in [begin, &begin.replace("begin", "end")] {
+                    latest.push((name, column.to_string()));
+                }
+            }
+        }
+        latest.extend(
+            self.deletes
+                .iter()
+                .map(|name| (name, "begin_snapshot".into())),
+        );
+        if latest.is_empty() {
+            return None;
+        }
+        let latest = latest.iter().map(|(name, column)| {
+            let name = quote_ident(name);
+            format!("(SELECT MAX({column}) FROM {name} WHERE {column} <= $1)")
+        });
+        Some(format!(
+            "SELECT GREATEST({}), (SELECT MAX(snapshot_id) FROM ducklake_snapshot)",
+            latest.collect::<Vec<_>>().join(", ")
+        ))
+    }
+}
+
+/// The latest snapshot from `first` to `last` whose ledger entry names table `table_id` in
+/// one of `tokens`.
+async fn ledger_names_table(
+    connection: &mut PgConnection,
+    table_id: i64,
+    (first, last): (i64, i64),
+    tokens: &[&str],
+) -> Result<Option<i64>> {
+    let tokens: Vec<String> = tokens
+        .iter()
+        .map(|token| format!("{token}:{table_id}"))
+        .collect();
+    Ok(sqlx::query_scalar(
+        "SELECT snapshot_id FROM ducklake_snapshot_changes
+         WHERE snapshot_id BETWEEN $2 AND $3
+               -- A cheap test first: only an entry naming the table's id is split.
+               AND strpos(changes_made, ':' || $1::BIGINT) > 0
+               AND regexp_split_to_array(
+                   changes_made, ',(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)'
+               ) && $4
+         ORDER BY snapshot_id DESC LIMIT 1",
+    )
+    .bind(table_id)
+    .bind(first)
+    .bind(last)
+    .bind(tokens)
+    .fetch_optional(connection)
+    .await?)
+}
+
+/// The latest snapshot after `$1`, up to `$2`, that neither the snapshots nor the change
+/// ledger hold, as a query of one value: DuckDB 1.3 to 1.5 deleted a snapshot's entry when
+/// they expired it, and nothing tells what it changed. None where the ledger has an entry
+/// for each.
+const SQL_FORGOTTEN: &str = "
+    SELECT gap.id FROM (
+        SELECT $2::BIGINT AS id
+        UNION ALL (
+            SELECT entry.snapshot_id - 1 FROM ducklake_snapshot_changes AS entry
+            WHERE entry.snapshot_id > $1 + 1 AND entry.snapshot_id <= $2
+              AND NOT EXISTS (SELECT 1 FROM ducklake_snapshot_changes AS before
+                              WHERE before.snapshot_id = entry.snapshot_id - 1)
+              AND NOT EXISTS (SELECT 1 FROM ducklake_snapshot AS kept
+                              WHERE kept.snapshot_id = entry.snapshot_id - 1)
+            ORDER BY entry.snapshot_id DESC LIMIT 1
+        )
+    ) AS gap
+    WHERE gap.id > $1
+      AND NOT EXISTS (SELECT 1 FROM ducklake_snapshot_changes WHERE snapshot_id = gap.id)
+      AND NOT EXISTS (SELECT 1 FROM ducklake_snapshot WHERE snapshot_id = gap.id)
+    ORDER BY gap.id DESC LIMIT 1";
+
+/// The latest snapshot up to `snapshot_id` that changed table `table_id`
+/// ([`MetadataProvider::get_table_head`]), in a catalog that dates the rows of its files
+/// (`partial_max`) where `dated`, and registers the tables of inlined rows where `inlined`.
+///
+/// It is the latest that the table's catalog rows tell of ([`sql_table_told`]) and that did
+/// more than rewrite files, or the latest that wrote or deleted a row kept in the catalog
+/// ([`InlinedTables`]). A flush moves those to files, no further than to the snapshot it read,
+/// so what is left of them is read too, and where one may have moved some between the two
+/// reads the files are read again: a row is in one or the other.
+///
+/// An expiry takes the rows of the files no kept snapshot reads, and with them a change only
+/// they told of: what a rewrite replaced, or a file whose last row was deleted. That needs the snapshot before the change, or the change's own, to be gone, so
+/// where one is, from the change found on, the ledger is asked for a later one. It keeps the
+/// entries of snapshots that expired, but where one is gone too ([`SQL_FORGOTTEN`]) the change
+/// may have been that one: naming it is late at worst, and never earlier than what was. It is
+/// searched for only where the ledger has fewer entries than there were snapshots.
+///
+/// Small statements, each only where the one before leaves it open. One that did it all would
+/// look costly enough for PostgreSQL to compile it, which takes longer than all of these.
+/// Nothing committed between them makes the answer an earlier one: a snapshot that is gone by
+/// then only has the ledger asked. A snapshot numbered but not committed would be taken for one
+/// that is gone, and the head fall once it was: this layout's writers number none so.
+async fn table_head_on(
+    connection: &mut PgConnection,
+    (dated, inlined): (bool, bool),
+    table_id: i64,
+    snapshot_id: i64,
+) -> Result<Option<i64>> {
+    let sql = sql_table_told(dated, inlined);
+    let ask = async |connection: &mut PgConnection, bound: i64| {
+        sqlx::query_as::<_, Told>(AssertSqlSafe(sql.as_str()))
+            .bind(table_id)
+            .bind(bound)
+            .bind(snapshot_id)
+            .fetch_optional(connection)
+            .await
+    };
+    let mut first = ask(connection, snapshot_id).await?;
+    let mut kept_inlined = None;
+    if let Some((.., newest, prefixed, bare, deletes, several)) = &mut first {
+        if *several {
+            return Err(crate::DuckLakeError::Unsupported(
+                "a store of several catalogs does not tell a table's head: its snapshots are not \
+                 numbered in the order they commit"
+                    .to_string(),
+            ));
+        }
+        let tables = InlinedTables {
+            rows: [std::mem::take(prefixed), std::mem::take(bare)],
+            deletes: deletes
+                .then(|| inlined_delete_table_name(table_id))
+                .transpose()?,
+        };
+        if let Some(sql) = tables.sql_latest() {
+            let read = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(AssertSqlSafe(sql))
+                .bind(snapshot_id)
+                .fetch_one(&mut *connection)
+                .await;
+            let unmoved = match read {
+                Ok((latest, then)) => {
+                    kept_inlined = latest;
+                    then == *newest
+                },
+                // undefined_table: dropped since by a flush that emptied it.
+                Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => {
+                    false
+                },
+                Err(error) => return Err(error.into()),
+            };
+            if !unmoved {
+                first = ask(connection, snapshot_id).await?;
+            }
+        }
+    }
+    let (mut bound, mut newest) = (snapshot_id, None);
+    let told = loop {
+        let told = match first.take() {
+            Some(first) => Some(first),
+            None if newest.is_none() => None,
+            None => ask(connection, bound).await?,
+        };
+        let Some((Some(at), upkeep, across, latest, ..)) = told else {
+            return Ok(None);
+        };
+        newest = newest.or(latest);
+        let within = match across {
+            Some(across) => {
+                ledger_names_table(connection, table_id, (across, bound), &FILE_ROWS_CHANGED)
+                    .await?
+            },
+            None => None,
+        };
+        match within {
+            Some(within) if within > at => break within,
+            _ if !upkeep => break at,
+            _ => bound = at - 1,
+        }
+    };
+    let told = told.max(kept_inlined.unwrap_or(0));
+    let through = newest.map_or(snapshot_id, |newest| newest.min(snapshot_id));
+    if told >= through {
+        return Ok(Some(told));
+    }
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ducklake_snapshot WHERE snapshot_id BETWEEN $1 AND $2",
+    )
+    .bind(told)
+    .bind(through)
+    .fetch_one(&mut *connection)
+    .await?;
+    if kept > through - told {
+        return Ok(Some(told));
+    }
+    let named = ledger_names_table(connection, table_id, (told, through), &ROWS_CHANGED).await?;
+    let entries: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ducklake_snapshot_changes
+         WHERE snapshot_id > $1 AND snapshot_id <= $2",
+    )
+    .bind(told)
+    .bind(through)
+    .fetch_one(&mut *connection)
+    .await?;
+    let forgotten: Option<i64> = match entries >= through - told {
+        true => None,
+        false => {
+            sqlx::query_scalar(SQL_FORGOTTEN)
+                .bind(told)
+                .bind(through)
+                .fetch_optional(&mut *connection)
+                .await?
+        },
+    };
+    Ok([Some(told), named, forgotten].into_iter().flatten().max())
+}
+
 impl MetadataProvider for PostgresMetadataProvider {
     /// One pooled connection inside `BEGIN ISOLATION LEVEL REPEATABLE READ,
     /// READ ONLY`, whose snapshot the first read fixes.
@@ -2841,10 +3170,11 @@ impl MetadataProvider for PostgresMetadataProvider {
             // rows and flushes leave no file row, and are named only there. The entry is
             // split on the commas outside quoted names, as `snapshot_change_tokens` splits
             // it, so a quoted name cannot pose as a change of another table. Its sort and
-            // partition rows, and `altered_table` alone, do not count. A snapshot expired
-            // since is still listed, without its time or entry.
+            // partition rows, and `altered_table` alone, do not count, nor does a snapshot
+            // that rewrote files alone. A snapshot expired since is still listed, without
+            // its time.
             let after = after.unwrap_or(-1);
-            let rows = sqlx::query(
+            let rows = sqlx::query(AssertSqlSafe(format!(
                 "WITH changed AS (
                     SELECT unnest(ARRAY[begin_snapshot, end_snapshot]) AS snapshot_id
                         FROM ducklake_table WHERE table_id = $1
@@ -2869,10 +3199,7 @@ impl MetadataProvider for PostgresMetadataProvider {
                               'inlined_insert:' || $1,
                               'inlined_delete:' || $1,
                               'flushed_inlined:' || $1,
-                              'inline_flush:' || $1,
-                              'merge_adjacent:' || $1,
-                              'rewrite_delete:' || $1,
-                              'compacted_table:' || $1
+                              'inline_flush:' || $1
                           ]::TEXT[]
                  )
                  SELECT changed.snapshot_id,
@@ -2896,8 +3223,9 @@ impl MetadataProvider for PostgresMetadataProvider {
                      LIMIT 1
                  ) AS changes ON TRUE
                  WHERE changed.snapshot_id > $2
+                   AND changes.changes_made ~ {UPKEEP_ENTRY} IS NOT TRUE
                  ORDER BY changed.snapshot_id",
-            )
+            )))
             .bind(table_id)
             .bind(after)
             .fetch_all(&mut *self.connection().await?)
@@ -3372,39 +3700,9 @@ impl MetadataProvider for PostgresMetadataProvider {
 
     fn get_table_head(&self, table_id: i64, snapshot_id: i64) -> Result<Option<i64>> {
         block_on(async {
-            // Every catalog row of the table begins, and may end, at a snapshot that
-            // changed it. Only those up to `snapshot_id` count, and none at all when the
-            // table is not live there.
-            let row = sqlx::query(
-                "SELECT MAX(changed) FROM (
-                    SELECT begin_snapshot AS changed FROM ducklake_table
-                        WHERE table_id = $1 AND begin_snapshot <= $2
-                    UNION ALL SELECT end_snapshot FROM ducklake_table
-                        WHERE table_id = $1 AND end_snapshot <= $2
-                    UNION ALL SELECT begin_snapshot FROM ducklake_column
-                        WHERE table_id = $1 AND begin_snapshot <= $2
-                    UNION ALL SELECT end_snapshot FROM ducklake_column
-                        WHERE table_id = $1 AND end_snapshot <= $2
-                    UNION ALL SELECT begin_snapshot FROM ducklake_data_file
-                        WHERE table_id = $1 AND begin_snapshot <= $2
-                    UNION ALL SELECT end_snapshot FROM ducklake_data_file
-                        WHERE table_id = $1 AND end_snapshot <= $2
-                    UNION ALL SELECT begin_snapshot FROM ducklake_delete_file
-                        WHERE table_id = $1 AND begin_snapshot <= $2
-                    UNION ALL SELECT end_snapshot FROM ducklake_delete_file
-                        WHERE table_id = $1 AND end_snapshot <= $2
-                ) AS changes
-                WHERE EXISTS (
-                    SELECT 1 FROM ducklake_table
-                    WHERE table_id = $1 AND begin_snapshot <= $2
-                      AND (end_snapshot IS NULL OR end_snapshot > $2)
-                )",
-            )
-            .bind(table_id)
-            .bind(snapshot_id)
-            .fetch_one(&mut *self.connection().await?)
-            .await?;
-            Ok(row.try_get::<Option<i64>, _>(0)?)
+            let has = self.schema_capabilities().await?;
+            let has = (has.data_file_partial_max, has.inlined_data_tables);
+            table_head_on(&mut *self.connection().await?, has, table_id, snapshot_id).await
         })
     }
 

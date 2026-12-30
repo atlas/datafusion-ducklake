@@ -533,6 +533,42 @@ fn a_newer_duckdb_catalog_this_release_may_write_is_written_and_left_at_its_vers
     );
 }
 
+/// Layout version 7 adds nothing on SQLite, so a catalog at 5 gains the index of version 6 and
+/// one at 6 its number alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catalog_at_version_5_or_6_is_migrated() {
+    let temp = TempDir::new().unwrap();
+    let url = url(&temp);
+    drop(SqliteMetadataWriter::new_with_init(&url).await.unwrap());
+    let schema = async || -> Vec<String> {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let created = schema().await;
+    for version in [5, 6] {
+        if version == 5 {
+            execute(&url, "DROP INDEX idx_ducklake_delete_file_data_file").await;
+        }
+        let sql = format!(
+            "UPDATE ducklake_metadata SET value = '{version}' WHERE key = '{LAYOUT_VERSION_KEY}'"
+        );
+        execute(&url, &sql).await;
+        let opened = SqliteMetadataWriter::new(&url).await;
+        assert!(
+            matches!(opened, Err(DuckLakeError::MigrationRequired(_))),
+            "{opened:?}"
+        );
+        SqliteMetadataWriter::migrate(&url).await.unwrap();
+        assert_eq!(schema().await, created, "from version {version}");
+        let recorded = rows(&url, LAYOUT_VERSION_KEY).await;
+        assert_eq!(recorded, [LAYOUT_VERSION.to_string()]);
+        SqliteMetadataWriter::new(&url).await.unwrap();
+    }
+}
+
 /// The index on `ducklake_delete_file (data_file_id)` reaches a layout version
 /// 3 catalog by `migrate`, and rebuilding the table to official's layout keeps
 /// it.

@@ -1074,6 +1074,7 @@ async fn a_stats_filter_reads_only_its_columns_statistics() {
 async fn a_layout_version_3_store_is_migrated_to_the_delete_file_index() {
     let (_container, url) = start().await;
     let pool = pool(&url).await;
+    let single = datafusion_ducklake::catalog_version::LAYOUT_VERSION.to_string();
     // Each layout from versions before the index.
     for (multicatalog, key, min_key, before, current) in [
         (
@@ -1088,21 +1089,21 @@ async fn a_layout_version_3_store_is_migrated_to_the_delete_file_index() {
             "datafusion_ducklake_version",
             "datafusion_ducklake_min_version",
             "1",
-            "6",
+            &single,
         ),
         (
             false,
             "datafusion_ducklake_version",
             "datafusion_ducklake_min_version",
             "4",
-            "6",
+            &single,
         ),
         (
             false,
             "datafusion_ducklake_version",
             "datafusion_ducklake_min_version",
             "5",
-            "6",
+            &single,
         ),
     ] {
         reset(&pool).await;

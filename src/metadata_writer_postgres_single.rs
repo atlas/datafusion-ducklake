@@ -305,18 +305,30 @@ const SQL_CREATE_TABLES: &[&str] = &[
 ];
 
 /// Indexes of the catalog tables that record many rows of one table, read by
-/// table: a table's changes (`MetadataProvider::list_table_changes`,
-/// `get_table_head`) are read from each, and without these every read scans the
-/// whole lake's files. Each holds both snapshots, so a read of a table's changes
-/// needs no row of the table itself. `ducklake_table` is read by its key. Part
-/// of the layout from layout version 5, created after the tables they index.
-const SQL_CREATE_TABLE_CHANGE_INDEXES: [&str; 3] = [
+/// table: a table's changes (`MetadataProvider::list_table_changes`) are read
+/// from those of `_changes`, and the latest of them (`get_table_head`) from an
+/// end of each, and without these every read scans the whole lake's files. Those
+/// of `_changes` hold both snapshots, so a read of a table's changes needs no row
+/// of the table itself, and the others only the rows that have what they are by.
+/// `ducklake_table` is read by its key. Those of `_changes` are part of the
+/// layout from layout version 5 and the others from 7, created after the tables
+/// they index, and the data files' before the delete files', the order commits
+/// write them in.
+const SQL_CREATE_TABLE_CHANGE_INDEXES: [&str; 7] = [
     "CREATE INDEX IF NOT EXISTS idx_ducklake_column_changes
         ON ducklake_column (table_id, begin_snapshot, end_snapshot)",
     "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_changes
         ON ducklake_data_file (table_id, begin_snapshot, end_snapshot)",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_ended
+        ON ducklake_data_file (table_id, end_snapshot) WHERE end_snapshot IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_dated
+        ON ducklake_data_file (table_id, partial_max) WHERE partial_max IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_changes
         ON ducklake_delete_file (table_id, begin_snapshot, end_snapshot)",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_ended
+        ON ducklake_delete_file (table_id, end_snapshot) WHERE end_snapshot IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_dated
+        ON ducklake_delete_file (table_id, partial_max) WHERE partial_max IS NOT NULL",
 ];
 
 /// Every commit that deletes from or compacts a data file, and every flush of
@@ -796,6 +808,10 @@ impl PostgresSingleCatalogMetadataWriter {
     /// created, to the layout this release writes, and record its layout
     /// version, in one transaction. A catalog official DuckDB created is
     /// refused. Opening a writer never migrates.
+    ///
+    /// Commits wait while it runs, and reads go on. It waits for those under way in turn, for
+    /// each lock at most 30 seconds or the `lock_timeout` the connection has, and past that
+    /// fails as a [`Conflict`](crate::DuckLakeError::Conflict) having changed nothing.
     pub async fn migrate_pool(pool: &PgPool) -> Result<()> {
         Self::migrate_lake(&LakePool::new(pool.clone())).await
     }
@@ -816,7 +832,9 @@ impl PostgresSingleCatalogMetadataWriter {
                 require_migratable(&state)?;
                 crate::metadata_writer::log_migration_start(BACKEND, "migrate", &state);
                 let before = catalog_shape(pool).await?;
-                upgrade_and_stamp(pool, None).await?;
+                upgrade_and_stamp(pool, None)
+                    .await
+                    .map_err(waited_too_long)?;
                 crate::metadata_writer::log_migration_finished(
                     BACKEND,
                     "migrate",
@@ -1234,6 +1252,28 @@ where
         .collect())
 }
 
+/// How long a migration waits for each lock it needs, where the connection sets no limit
+/// (`lock_timeout`) of its own.
+const MIGRATION_LOCK_WAIT: &str = "30s";
+
+/// `error` of a migration, or what to do where it gave up waiting for a lock.
+fn waited_too_long(error: crate::DuckLakeError) -> crate::DuckLakeError {
+    match &error {
+        // lock_not_available
+        crate::DuckLakeError::Sqlx(sqlx::Error::Database(cause))
+            if cause.code().as_deref() == Some("55P03") =>
+        {
+            crate::DuckLakeError::Conflict(
+                "the migration gave up waiting for a commit under way and changed nothing; run it \
+                 again, and if it gives up again, end the transaction that holds the catalog's \
+                 tables (pg_stat_activity, pg_locks)"
+                    .to_string(),
+            )
+        },
+        _ => error,
+    }
+}
+
 /// Create or upgrade every table, column, function and counter this writer
 /// uses, then record the layout ([`crate::catalog_version::Layout::stamp`]),
 /// in one transaction. It creates and alters only what the catalog lacks, so a
@@ -1279,6 +1319,23 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
         if recorded.is_some_and(|version| version >= SINGLE_CATALOG.current) {
             return Ok(());
         }
+        // What waits here holds up every commit behind it, so no wait is long, nor longer than
+        // the caller's own limit.
+        sqlx::query(
+            "SELECT set_config('lock_timeout', $1, true)
+             WHERE current_setting('lock_timeout') = '0'",
+        )
+        .bind(MIGRATION_LOCK_WAIT)
+        .execute(&mut *tx)
+        .await?;
+        // Building an index waits for the writers of its table, who may hold it and wait here
+        // for another. Every commit of this writer begins by taking its snapshot's id from a
+        // row of this table, so none is under way past this lock and the next wait at it,
+        // holding nothing. Official DuckDB's take none here; they write the data files before
+        // the delete files, the order the indexes are built in.
+        sqlx::query("LOCK TABLE ducklake_metadata IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
     }
     create_missing_tables(&mut tx).await?;
     let function: bool =
@@ -1297,9 +1354,6 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
                 .await?;
         }
     }
-    create_missing(&mut tx, &SQL_CREATE_TABLE_CHANGE_INDEXES).await?;
-    // After its table, which the loop above creates.
-    create_missing(&mut tx, &[SQL_CREATE_DELETE_FILE_INDEX]).await?;
     // A catalog created elsewhere may have `changes_made` NOT NULL, but the
     // row is seeded NULL and filled in at commit.
     let changes_not_null: bool = sqlx::query_scalar(
@@ -1317,6 +1371,9 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
         .await?;
     }
     add_official_columns(&mut tx).await?;
+    // Two of these are of a column the step before may have added.
+    create_missing(&mut tx, &SQL_CREATE_TABLE_CHANGE_INDEXES).await?;
+    create_missing(&mut tx, &[SQL_CREATE_DELETE_FILE_INDEX]).await?;
     for (key, max_sql) in COUNTERS {
         seed_counter(&mut tx, key, max_sql).await?;
     }

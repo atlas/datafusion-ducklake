@@ -19,7 +19,7 @@ use datafusion_ducklake::metadata_writer::MetadataWriter;
 use datafusion_ducklake::overlay::{DuckLakeOverlayTable, OverlayBaseProvider};
 use datafusion_ducklake::overlay_postgres::load_overlay_base;
 use datafusion_ducklake::{
-    DuckLakeCatalog, DuckLakeTable, DuckLakeTableWriter, LakePool, MetadataProvider,
+    DuckLakeCatalog, DuckLakeError, DuckLakeTable, DuckLakeTableWriter, LakePool, MetadataProvider,
     PostgresMetadataProvider, PostgresSingleCatalogMetadataWriter, register_ducklake_functions,
 };
 
@@ -457,38 +457,176 @@ async fn migrating_a_lake_at_layout_version_3_adds_the_overlay_tables() {
     lake.writer().await;
 }
 
-/// The indexes a table's changes are read by are part of the layout: a lake at
-/// layout version 4 gains them on migrate.
+/// Saves beside a migration are all kept, and none is given up as a deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_lake_is_migrated_while_it_is_written() {
+    const TABLES: i64 = 4;
+    let lake = Arc::new(Lake::start().await);
+    let writer = lake.writer().await;
+    for table in 0..TABLES {
+        lake.write(&format!("t{table}"), &[1, 2, 3], &["a", "b", "c"])
+            .await;
+    }
+    for round in 0..12 {
+        sqlx::raw_sql(
+            "DROP INDEX lake.idx_ducklake_data_file_ended, lake.idx_ducklake_delete_file_ended,
+                        lake.idx_ducklake_data_file_dated, lake.idx_ducklake_delete_file_dated,
+                        lake.idx_ducklake_delete_file_data_file;
+             UPDATE lake.ducklake_metadata SET value = '5'
+             WHERE key = 'datafusion_ducklake_version' AND scope IS NULL",
+        )
+        .execute(&lake.pool)
+        .await
+        .unwrap();
+        let saves: Vec<_> = (0..TABLES)
+            .map(|table| {
+                let (lake, writer) = (lake.clone(), writer.clone());
+                tokio::spawn(async move {
+                    // Each writes a data file and a delete file.
+                    for save in 0..6 {
+                        let catalog =
+                            DuckLakeCatalog::with_writer(lake.provider(), writer.clone()).unwrap();
+                        let ctx = SessionContext::new();
+                        ctx.register_catalog("lake", Arc::new(catalog));
+                        let sql = format!(
+                            "UPDATE lake.main.t{table} SET name = '{round} {save}' WHERE id = 1"
+                        );
+                        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(20 * round)).await;
+        PostgresSingleCatalogMetadataWriter::migrate_lake(&lake.lake_pool())
+            .await
+            .unwrap();
+        for save in saves {
+            save.await.unwrap();
+        }
+    }
+    for table in 0..TABLES {
+        let name: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT string_agg(changes_made, ' ') FROM lake.ducklake_snapshot_changes
+             WHERE changes_made LIKE '%inserted_into_table:{}%'",
+            lake.table_id(&format!("t{table}")).await
+        )))
+        .fetch_one(&lake.pool)
+        .await
+        .unwrap();
+        assert_eq!(name.matches("inserted_into_table").count(), 1 + 12 * 6);
+    }
+}
+
+/// A migration holds no lock a commit under way may want. One of this crate's it waits for from
+/// its first statement, the taking of a snapshot's id, whichever file table it writes first.
+/// One of official DuckDB's, which takes no lock there, it waits for at the data files, which
+/// that writes first. It gives up in time where a commit does not end.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
-async fn migrating_a_lake_at_layout_version_4_adds_the_change_indexes() {
+async fn a_migration_waits_for_a_commit_under_way_and_not_for_long() {
+    let lake = Lake::start().await;
+    let port = lake._container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgresql://postgres:postgres@127.0.0.1:{port}/postgres");
+    let impatient = LakePool::connect(&format!("{url}?options[lock_timeout]=500ms"), 2)
+        .await
+        .unwrap();
+    let ours = "UPDATE lake.ducklake_metadata SET value = value
+                WHERE key = 'next_snapshot_id' AND scope IS NULL";
+    let writes = |table: &str| format!("LOCK TABLE lake.{table} IN ROW EXCLUSIVE MODE NOWAIT");
+    let (data, delete) = (writes("ducklake_data_file"), writes("ducklake_delete_file"));
+    for (begins, then) in [(ours, vec![&delete, &data]), (&data, vec![&delete])] {
+        sqlx::raw_sql(
+            "DROP INDEX lake.idx_ducklake_data_file_ended, lake.idx_ducklake_delete_file_ended,
+                        lake.idx_ducklake_data_file_dated, lake.idx_ducklake_delete_file_dated,
+                        lake.idx_ducklake_delete_file_data_file;
+             UPDATE lake.ducklake_metadata SET value = '5'
+             WHERE key = 'datafusion_ducklake_version' AND scope IS NULL",
+        )
+        .execute(&lake.pool)
+        .await
+        .unwrap();
+        let mut commit = lake.pool.begin().await.unwrap();
+        let mut run = async |sql: &str| {
+            let sql = sqlx::AssertSqlSafe(sql.to_string());
+            sqlx::query(sql).execute(&mut *commit).await.unwrap();
+        };
+        run(begins).await;
+        let gave_up = PostgresSingleCatalogMetadataWriter::migrate_lake(&LakePool::in_schema(
+            impatient.clone(),
+            LAKE,
+        ))
+        .await;
+        let Err(DuckLakeError::Conflict(why)) = gave_up else {
+            panic!("{begins}: {gave_up:?}");
+        };
+        assert!(why.contains("pg_stat_activity"), "{why}");
+
+        let pool = lake.lake_pool();
+        let migrating =
+            tokio::spawn(
+                async move { PostgresSingleCatalogMetadataWriter::migrate_lake(&pool).await },
+            );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let waiting = async || -> i64 {
+            let sql = "SELECT count(*) FROM pg_locks WHERE NOT granted";
+            sqlx::query_scalar(sql).fetch_one(&lake.pool).await.unwrap()
+        };
+        while waiting().await == 0 {
+            assert!(
+                std::time::Instant::now() < deadline && !migrating.is_finished(),
+                "the migration does not wait for {begins}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for sql in then {
+            run(sql).await;
+        }
+        commit.commit().await.unwrap();
+        migrating.await.unwrap().unwrap();
+    }
+}
+
+/// The indexes a table's changes are read by are part of the layout: a lake at
+/// layout version 4 gains them on migrate, and one at version 5 or 6 those it lacks.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn migrating_a_lake_at_an_earlier_layout_version_adds_the_change_indexes() {
     let lake = Lake::start().await;
     let indexes = async || -> i64 {
         sqlx::query_scalar(
             "SELECT count(*) FROM pg_indexes
-             WHERE schemaname = $1 AND indexname IN (
-                 'idx_ducklake_column_changes', 'idx_ducklake_data_file_changes',
-                 'idx_ducklake_delete_file_changes')",
+             WHERE schemaname = $1 AND indexname ~ '^idx_ducklake_.*_(changes|ended|dated)$'",
         )
         .bind(LAKE)
         .fetch_one(&lake.pool)
         .await
         .unwrap()
     };
-    assert_eq!(indexes().await, 3);
-    sqlx::raw_sql(
-        "DROP INDEX lake.idx_ducklake_column_changes, lake.idx_ducklake_data_file_changes,
-                    lake.idx_ducklake_delete_file_changes;
-         UPDATE lake.ducklake_metadata SET value = '4'
-         WHERE key = 'datafusion_ducklake_version' AND scope IS NULL",
-    )
-    .execute(&lake.pool)
-    .await
-    .unwrap();
-
-    PostgresSingleCatalogMetadataWriter::migrate_lake(&lake.lake_pool())
+    assert_eq!(indexes().await, 7);
+    let of_version_7 = "lake.idx_ducklake_data_file_ended, lake.idx_ducklake_delete_file_ended,
+                        lake.idx_ducklake_data_file_dated, lake.idx_ducklake_delete_file_dated";
+    let of_version_5 = "lake.idx_ducklake_column_changes, lake.idx_ducklake_data_file_changes,
+                        lake.idx_ducklake_delete_file_changes";
+    for (version, lacks) in [
+        (4, format!("{of_version_5}, {of_version_7}")),
+        (5, of_version_7.to_string()),
+        (6, of_version_7.to_string()),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX {lacks};
+             UPDATE lake.ducklake_metadata SET value = '{version}'
+             WHERE key = 'datafusion_ducklake_version' AND scope IS NULL"
+        )))
+        .execute(&lake.pool)
         .await
         .unwrap();
+        assert!(indexes().await < 7);
 
-    assert_eq!(indexes().await, 3);
+        PostgresSingleCatalogMetadataWriter::migrate_lake(&lake.lake_pool())
+            .await
+            .unwrap();
+
+        assert_eq!(indexes().await, 7, "from version {version}");
+    }
 }

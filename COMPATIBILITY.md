@@ -113,6 +113,14 @@ official DuckLake**, which has one `version` and migrates from it when attached 
   release would read, write or clean up wrongly; an addition older releases can ignore, such
   as an index or a nullable column whose NULL keeps the old meaning, leaves it. It never goes
   down. Official has one `version` that must match exactly; it has no minimum.
+- Single-catalog layout version 7 adds, on PostgreSQL, indexes of `ducklake_data_file` and
+  `ducklake_delete_file` by `(table_id, end_snapshot)` and `(table_id, partial_max)`, which a
+  table's latest change is read by. The minimum version stays 3. `migrate` creates them, and
+  this crate's commits to the catalog wait from when it begins until it ends, reads going on;
+  to shorten that on a large catalog, create them first under the same names with
+  `CREATE INDEX CONCURRENTLY`. It gives up, having changed nothing, where a commit under way
+  keeps it waiting for 30 seconds, or for the connection's own `lock_timeout`. Official
+  DuckDB's commits do not take the lock it begins with; they wait only as an index is built.
 - Single-catalog layout version 6 adds the `ducklake_delete_file (data_file_id)` index on every
   backend but DuckDB. The minimum version stays 3. `migrate` creates it, and on PostgreSQL blocks
   writes to that table meanwhile; the entry on that index below says how to avoid it.

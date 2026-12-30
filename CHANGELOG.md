@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `DuckLakeTable::fold_delete_files` puts the delete files a data file has had into one that dates
+  each deletion, so a change feed opens one and not one a commit. Standard PostgreSQL layout only.
 - `LakePool::connect_for_locks`: a pool for tables' locks whose connections have the server drop
   them, and their locks, about 30 seconds after their machine died (TCP keepalives and
   `tcp_user_timeout`).

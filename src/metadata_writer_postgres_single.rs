@@ -39,9 +39,9 @@ use crate::metadata_writer::{
     table_write_changes, tag_change, top_level_column_ids, validate_name,
 };
 use crate::metadata_writer::{
-    InlinedFlushTable, LEGACY_CATALOG_ID_COUNTERS, ReservedTableId, inlined_flush_changes,
-    inlined_inserts, positional_columns, refuse_changed_table_id, reserved_id_taken,
-    validate_inlined_flush,
+    FoldedDeletes, InlinedFlushTable, LEGACY_CATALOG_ID_COUNTERS, ReservedTableId,
+    inlined_flush_changes, inlined_inserts, positional_columns, refuse_changed_table_id,
+    reserved_id_taken, validate_inlined_flush,
 };
 use crate::metadata_writer::{created_name, directory_path, table_directory};
 use crate::metadata_writer_postgres::apply_inlined_flush_at_snapshot;
@@ -56,6 +56,7 @@ use crate::metadata_writer_postgres::{
 use crate::partition::PartitionTransform;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Row};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const DEFAULT_MAX_CONNECTIONS: u32 = 5;
@@ -2031,6 +2032,135 @@ async fn insert_snapshot(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Resu
     Ok((snapshot_id, schema_version))
 }
 
+/// The latest snapshot up to `snapshot_id` that changed table `table_id`, as this
+/// transaction sees it.
+async fn table_head(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: i64,
+    snapshot_id: i64,
+) -> Result<Option<i64>> {
+    crate::metadata_provider_postgres::table_head_on(tx, (true, true), table_id, snapshot_id).await
+}
+
+/// Refuse a commit that changes no row of table `table_id` and yet moved its head from
+/// `before`. What reads the table keeps rows and results by its head, which may never go
+/// back, so such work is left undone.
+async fn require_head(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: i64,
+    snapshot_id: i64,
+    before: Option<i64>,
+) -> Result<()> {
+    let after = table_head(tx, table_id, snapshot_id).await?;
+    if after == before {
+        return Ok(());
+    }
+    Err(crate::DuckLakeError::Conflict(format!(
+        "compacting table {table_id} would move its head from {before:?} to {after:?}, though it \
+         changes no row"
+    )))
+}
+
+/// Put each of `folds` in the place of the delete files it folds, whose files are scheduled
+/// for deletion. A fixed number of statements, since a commit keeps the lake's others
+/// waiting.
+async fn replace_delete_files(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: i64,
+    folds: &[FoldedDeletes],
+) -> Result<()> {
+    let replaced: Vec<i64> = folds
+        .iter()
+        .flat_map(|fold| fold.replaced.iter().copied())
+        .collect();
+    let found: HashMap<i64, (i64, Option<i64>)> = sqlx::query_as::<_, (i64, i64, Option<i64>)>(
+        "SELECT delete_file_id, data_file_id, end_snapshot FROM ducklake_delete_file
+         WHERE table_id = $1 AND delete_file_id = ANY($2)",
+    )
+    .bind(table_id)
+    .bind(&replaced)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|(delete_file_id, data_file_id, end)| (delete_file_id, (data_file_id, end)))
+    .collect();
+    let mut ends = Vec::with_capacity(folds.len());
+    for fold in folds {
+        let mut end = None;
+        for delete_file_id in &fold.replaced {
+            match found.get(delete_file_id) {
+                Some((data_file_id, ended)) if *data_file_id == fold.data_file_id => end = *ended,
+                _ => {
+                    return Err(crate::DuckLakeError::Conflict(format!(
+                        "delete file {delete_file_id} of data file {} of table {table_id} was \
+                         replaced since it was read",
+                        fold.data_file_id
+                    )));
+                },
+            }
+        }
+        ends.push(end);
+    }
+    let resolved = crate::metadata_writer_postgres::FLUSH_RESOLVED_PATH;
+    let relative = crate::metadata_writer_postgres::COMPACTION_REL_FLAG;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO ducklake_files_scheduled_for_deletion
+             (data_file_id, path, path_is_relative, schedule_start)
+         SELECT df.delete_file_id, {resolved}, {relative}, NOW()
+         FROM ducklake_delete_file df
+         JOIN ducklake_table t ON t.table_id = df.table_id AND t.end_snapshot IS NULL
+         JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+         WHERE df.delete_file_id = ANY($1)"
+    )))
+    .bind(&replaced)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("DELETE FROM ducklake_delete_file WHERE delete_file_id = ANY($1)")
+        .bind(&replaced)
+        .execute(&mut **tx)
+        .await?;
+    let files = || folds.iter().map(|fold| &fold.delete.delete);
+    sqlx::query(
+        "INSERT INTO ducklake_delete_file
+             (table_id, data_file_id, path, path_is_relative, file_size_bytes, footer_size,
+              delete_count, begin_snapshot, partial_max, end_snapshot)
+         SELECT $1, * FROM UNNEST($2::BIGINT[], $3::VARCHAR[], $4::BOOLEAN[], $5::BIGINT[],
+             $6::BIGINT[], $7::BIGINT[], $8::BIGINT[], $9::BIGINT[], $10::BIGINT[])",
+    )
+    .bind(table_id)
+    .bind(
+        folds
+            .iter()
+            .map(|fold| fold.data_file_id)
+            .collect::<Vec<_>>(),
+    )
+    .bind(files().map(|file| file.path.clone()).collect::<Vec<_>>())
+    .bind(
+        files()
+            .map(|file| file.path_is_relative)
+            .collect::<Vec<_>>(),
+    )
+    .bind(files().map(|file| file.file_size_bytes).collect::<Vec<_>>())
+    .bind(files().map(|file| file.footer_size).collect::<Vec<_>>())
+    .bind(files().map(|file| file.delete_count).collect::<Vec<_>>())
+    .bind(
+        folds
+            .iter()
+            .map(|fold| fold.delete.begin_snapshot)
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        folds
+            .iter()
+            .map(|fold| fold.delete.partial_max)
+            .collect::<Vec<_>>(),
+    )
+    .bind(&ends)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Append to this snapshot's `changes_made` list and stamp its commit metadata.
 /// Appends rather than overwrites: one snapshot can create a schema, a table, and
 /// insert rows.
@@ -3362,6 +3492,41 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
                 &SnapshotCommitMetadata::default(),
             )
             .await?;
+            self.commit_networked(tx).await?;
+            Ok(snapshot_id)
+        })
+    }
+
+    fn commit_folded_deletes(
+        &self,
+        table_id: i64,
+        base_snapshot: i64,
+        folds: &[FoldedDeletes],
+    ) -> Result<i64> {
+        self.block_on(async {
+            let mut tx = self.pool.begin().await?;
+            let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
+            let head = table_head(&mut tx, table_id, snapshot_id).await?;
+            crate::metadata_writer_postgres::check_table_conflicts(
+                &mut tx,
+                table_id,
+                base_snapshot,
+                crate::metadata_writer::TableChanges::compaction(),
+                &crate::metadata_writer::FileChanges::default(),
+            )
+            .await?;
+            replace_delete_files(&mut tx, table_id, folds).await?;
+            record_snapshot_changes(
+                &mut tx,
+                snapshot_id,
+                &crate::metadata_writer::compaction_change(
+                    crate::metadata_writer::SourceRetirement::Remove,
+                    table_id,
+                ),
+                &SnapshotCommitMetadata::default(),
+            )
+            .await?;
+            require_head(&mut tx, table_id, snapshot_id, head).await?;
             self.commit_networked(tx).await?;
             Ok(snapshot_id)
         })

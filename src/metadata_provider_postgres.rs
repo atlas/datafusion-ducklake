@@ -16,15 +16,15 @@ use crate::metadata_provider::{
 };
 use crate::metadata_provider::{
     ColumnTag, ColumnWithTable, ConsistentRead, DataFileChange, DeleteFileChange,
-    DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData,
-    DuckLakeInlinedDelete, DuckLakeNameMapping, DuckLakeNameMappingEntry, DuckLakeStatistics,
-    DuckLakeTableColumn, DuckLakeTableColumnStatistics, DuckLakeTableField, DuckLakeTableFile,
-    DuckLakeTableStatistics, DuckLakeTag, FileWithTable, InlinedDataBackend, InlinedTableLayout,
-    MetadataProvider, MetadataSetting, ObjectTag, SchemaMetadata, SnapshotChangeMetadata,
-    SnapshotKept, SnapshotMetadata, TableMetadata, TableWithSchema, TagTarget, ViewMetadata,
-    ViewWithSchema, block_on, inlined_delete_table_name, inlined_text_projection,
-    is_inlined_data_table, parse_inlined_rows_with_present, reconstruct_columns,
-    reconstruct_columns_with_table, resolve_metadata_settings,
+    DeleteFileVersion, DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata,
+    DuckLakeInlinedData, DuckLakeInlinedDelete, DuckLakeNameMapping, DuckLakeNameMappingEntry,
+    DuckLakeStatistics, DuckLakeTableColumn, DuckLakeTableColumnStatistics, DuckLakeTableField,
+    DuckLakeTableFile, DuckLakeTableStatistics, DuckLakeTag, FileWithTable, InlinedDataBackend,
+    InlinedTableLayout, MetadataProvider, MetadataSetting, ObjectTag, SchemaMetadata,
+    SnapshotChangeMetadata, SnapshotKept, SnapshotMetadata, TableMetadata, TableWithSchema,
+    TagTarget, ViewMetadata, ViewWithSchema, block_on, inlined_delete_table_name,
+    inlined_text_projection, is_inlined_data_table, parse_inlined_rows_with_present,
+    reconstruct_columns, reconstruct_columns_with_table, resolve_metadata_settings,
 };
 use crate::metadata_provider::{
     DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData, DuckLakeInlinedRows,
@@ -2965,7 +2965,7 @@ const SQL_FORGOTTEN: &str = "
 /// Nothing committed between them makes the answer an earlier one: a snapshot that is gone by
 /// then only has the ledger asked. A snapshot numbered but not committed would be taken for one
 /// that is gone, and the head fall once it was: this layout's writers number none so.
-async fn table_head_on(
+pub(crate) async fn table_head_on(
     connection: &mut PgConnection,
     (dated, inlined): (bool, bool),
     table_id: i64,
@@ -4803,6 +4803,58 @@ impl MetadataProvider for PostgresMetadataProvider {
         block_on(async {
             let mut connection = self.connection().await?;
             delete_file_begin_snapshot_on(&mut connection, delete_file_id).await
+        })
+    }
+
+    fn get_delete_file_versions(
+        &self,
+        table_id: i64,
+        at_least: usize,
+        limit: usize,
+    ) -> Result<Vec<DeleteFileVersion>> {
+        block_on(async {
+            let rows = sqlx::query(
+                "SELECT del.data_file_id, data.path, data.path_is_relative,
+                        data.file_size_bytes, data.encryption_key,
+                        del.delete_file_id, del.path, del.path_is_relative,
+                        del.file_size_bytes, del.footer_size, del.encryption_key,
+                        del.delete_count, del.begin_snapshot, del.end_snapshot
+                 FROM (
+                     SELECT *, COUNT(*) OVER (PARTITION BY data_file_id) AS versions
+                     FROM ducklake_delete_file WHERE table_id = $1
+                 ) AS del
+                 JOIN ducklake_data_file AS data
+                   ON data.data_file_id = del.data_file_id
+                  AND data.table_id = $1 AND data.end_snapshot IS NULL
+                 WHERE del.versions >= $2
+                 ORDER BY del.data_file_id, del.begin_snapshot, del.delete_file_id
+                 LIMIT $3",
+            )
+            .bind(table_id)
+            .bind(i64::try_from(at_least).unwrap_or(i64::MAX))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&mut *self.connection().await?)
+            .await?;
+            rows.into_iter()
+                .map(|row| {
+                    let mut data_file =
+                        DuckLakeFileData::new(row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
+                    data_file.encryption_key = row.try_get(4)?;
+                    let mut file =
+                        DuckLakeFileData::new(row.try_get(6)?, row.try_get(7)?, row.try_get(8)?);
+                    file.footer_size = row.try_get(9)?;
+                    file.encryption_key = row.try_get(10)?;
+                    Ok(DeleteFileVersion {
+                        data_file_id: row.try_get(0)?,
+                        data_file,
+                        delete_file_id: row.try_get(5)?,
+                        file,
+                        delete_count: row.try_get(11)?,
+                        begin_snapshot: row.try_get(12)?,
+                        end_snapshot: row.try_get(13)?,
+                    })
+                })
+                .collect()
         })
     }
 

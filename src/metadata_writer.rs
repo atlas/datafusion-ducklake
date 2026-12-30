@@ -3700,6 +3700,20 @@ pub struct InlinedFlushDeleteFile {
     pub end_snapshot: Option<i64>,
 }
 
+/// The delete file that takes the place of several a data file has had
+/// ([`MetadataWriter::commit_folded_deletes`]). It names what they delete, each position
+/// with the snapshot that deleted it.
+#[derive(Debug, Clone)]
+pub struct FoldedDeletes {
+    /// The data file whose delete files are folded.
+    pub data_file_id: i64,
+    /// The delete files folded, in the order they applied, with none between them left out.
+    pub replaced: Vec<i64>,
+    /// The file that takes their place. It is registered to end where the last of
+    /// `replaced` ends when the commit reads it, whatever `end_snapshot` it was written with.
+    pub delete: InlinedFlushDeleteFile,
+}
+
 /// One Parquet file an inlined-data flush wrote from a physical inlined table.
 ///
 /// The file embeds each row's row id and the snapshot that inserted it, so it
@@ -6419,6 +6433,31 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     ) -> Result<CommitIds> {
         Err(DuckLakeError::InvalidConfig(
             "compaction is not supported on this metadata backend".to_string(),
+        ))
+    }
+
+    /// Commit a fold of delete files
+    /// ([`DuckLakeTable::fold_delete_files`](crate::DuckLakeTable::fold_delete_files)) in
+    /// ONE new snapshot: each of `folds` registered in the place of the delete files it
+    /// folds, whose rows are removed and whose files are scheduled for deletion. Nothing is
+    /// deleted from storage. The ledger records it as `merge_adjacent:<id>`, the name
+    /// official DuckLake knows for work on files that changes no row.
+    ///
+    /// Aborts with [`crate::DuckLakeError::Conflict`] when the table was dropped since
+    /// `base_snapshot`, when a delete file it folds is gone, and when the table's head
+    /// ([`MetadataProvider::get_table_head`](crate::MetadataProvider::get_table_head))
+    /// would not stay where it is. A networked commit whose outcome is unknown is
+    /// [`crate::DuckLakeError::CommitOutcomeUnknown`], as for every commit of a write.
+    ///
+    /// Default: unsupported.
+    fn commit_folded_deletes(
+        &self,
+        _table_id: i64,
+        _base_snapshot: i64,
+        _folds: &[FoldedDeletes],
+    ) -> Result<i64> {
+        Err(DuckLakeError::InvalidConfig(
+            "folding delete files is not supported on this metadata backend".to_string(),
         ))
     }
 

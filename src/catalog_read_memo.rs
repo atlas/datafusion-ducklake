@@ -19,14 +19,14 @@ use crate::Result;
 use crate::inlined_filter::{InlinedDataScan, InlinedFilter, InlinedScanRead};
 use crate::metadata_provider::{
     ColumnTag, ColumnWithTable, CommitMessages, ConsistentRead, DataFileChange, DeleteFileChange,
-    DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata, DuckLakeInlinedData,
-    DuckLakeInlinedDelete, DuckLakeInlinedFileDeleteForFlush, DuckLakeInlinedFlushData,
-    DuckLakeInlinedRows, DuckLakeNameMapping, DuckLakeStatistics, DuckLakeTableColumn,
-    DuckLakeTableField, DuckLakeTableFile, DuckLakeTag, FILE_METADATA_BATCH_SIZE, FileWithTable,
-    InlinedFileDeleteChange, InlinedRowSelection, InlinedRowsAfter, MetadataProvider, ObjectTag,
-    RowChangeLimit, SchemaMetadata, SnapshotChangeMetadata, SnapshotKept, SnapshotMetadata,
-    SnapshotRowChanges, TableMetadata, TableRowChange, TableWithSchema, TagTarget, ViewMetadata,
-    ViewWithSchema,
+    DeleteFileVersion, DuckLakeFileColumnStatistics, DuckLakeFileData, DuckLakeFileMetadata,
+    DuckLakeInlinedData, DuckLakeInlinedDelete, DuckLakeInlinedFileDeleteForFlush,
+    DuckLakeInlinedFlushData, DuckLakeInlinedRows, DuckLakeNameMapping, DuckLakeStatistics,
+    DuckLakeTableColumn, DuckLakeTableField, DuckLakeTableFile, DuckLakeTag,
+    FILE_METADATA_BATCH_SIZE, FileWithTable, InlinedFileDeleteChange, InlinedRowSelection,
+    InlinedRowsAfter, MetadataProvider, ObjectTag, RowChangeLimit, SchemaMetadata,
+    SnapshotChangeMetadata, SnapshotKept, SnapshotMetadata, SnapshotRowChanges, TableMetadata,
+    TableRowChange, TableWithSchema, TagTarget, ViewMetadata, ViewWithSchema,
 };
 use crate::partition::PartitionSpec;
 use crate::sort::SortSpec;
@@ -1081,6 +1081,16 @@ impl MetadataProvider for MemoizedMetadataProvider {
     fn get_delete_file_begin_snapshot(&self, delete_file_id: i64) -> Result<Option<i64>> {
         self.reader()?
             .get_delete_file_begin_snapshot(delete_file_id)
+    }
+
+    fn get_delete_file_versions(
+        &self,
+        table_id: i64,
+        at_least: usize,
+        limit: usize,
+    ) -> Result<Vec<DeleteFileVersion>> {
+        self.reader()?
+            .get_delete_file_versions(table_id, at_least, limit)
     }
 
     fn get_inlined_data_with_row_ids(

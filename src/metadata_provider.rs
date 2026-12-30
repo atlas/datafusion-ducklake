@@ -2670,6 +2670,27 @@ impl DuckLakeFileData {
     }
 }
 
+/// One of the delete files a data file has had, live or ended
+/// ([`MetadataProvider::get_delete_file_versions`]).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct DeleteFileVersion {
+    /// The data file whose rows it deletes.
+    pub data_file_id: i64,
+    /// The data file's path, as its catalog row records it.
+    pub data_file: DuckLakeFileData,
+    /// The delete file's own id.
+    pub delete_file_id: i64,
+    /// The delete file.
+    pub file: DuckLakeFileData,
+    /// How many rows it deletes.
+    pub delete_count: i64,
+    /// The first snapshot it applies at.
+    pub begin_snapshot: i64,
+    /// The snapshot from which another took its place, or `None` while it is live.
+    pub end_snapshot: Option<i64>,
+}
+
 /// Represents a data file and its associated delete file (if any) for a DuckLake table
 #[derive(Debug, Clone)]
 pub struct DuckLakeTableFile {
@@ -3642,6 +3663,26 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     fn get_delete_file_begin_snapshot(&self, _delete_file_id: i64) -> Result<Option<i64>> {
         Err(crate::DuckLakeError::Unsupported(
             "this metadata provider cannot look up a delete file's begin_snapshot".to_string(),
+        ))
+    }
+
+    /// Every delete file, live or ended, of the live data files of `table_id` that have
+    /// had at least `at_least` of them, at most `limit` in all: by data file, and a data
+    /// file's in the order they applied, so what a limit cuts is the end of the last one's.
+    ///
+    /// A data file deleted from in many commits has one for each, every one holding the
+    /// deletions of those before it. What folds them
+    /// ([`DuckLakeTable::fold_delete_files`](crate::DuckLakeTable::fold_delete_files))
+    /// reads them all. The default is unsupported.
+    fn get_delete_file_versions(
+        &self,
+        _table_id: i64,
+        _at_least: usize,
+        _limit: usize,
+    ) -> Result<Vec<DeleteFileVersion>> {
+        Err(DuckLakeError::InvalidConfig(
+            "listing a data file's delete files is not supported on this metadata backend"
+                .to_string(),
         ))
     }
 

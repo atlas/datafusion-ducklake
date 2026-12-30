@@ -128,6 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   literal that names every field needs `sort: None` or `..Default::default()`.
 - **BREAKING** (behaviour): a merge or delete rewrite of a sorted table fails when its sort fails,
   and writes unsorted rows only when a sort key cannot be evaluated or ordered.
+- Filtered file listings on PostgreSQL take a tenth of the time; a file whose stored bound is longer
+  than 255 bytes is always read.
 - **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
   session's memory pool (the runtime's `memory_pool`) as it grows, and give it back as they let
   go: every byte their sort reserves (its threshold, `KeyedMutationOptions::sort_memory_bytes`,

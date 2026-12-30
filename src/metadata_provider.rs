@@ -3666,8 +3666,9 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     }
 
     /// Every delete file, live or ended, of the live data files of `table_id` that have
-    /// had at least `at_least` of them, at most `limit` in all: by data file, and a data
-    /// file's in the order they applied, so what a limit cuts is the end of the last one's.
+    /// had at least `at_least` of them, of `data_files` alone when given and of those with a
+    /// higher id than `after`, at most `limit` in all: by data file, and a data file's in the
+    /// order they applied, so what a limit cuts is the end of the last one's.
     ///
     /// A data file deleted from in many commits has one for each, every one holding the
     /// deletions of those before it. What folds them
@@ -3676,11 +3677,24 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     fn get_delete_file_versions(
         &self,
         _table_id: i64,
+        _data_files: Option<&[i64]>,
+        _after: Option<i64>,
         _at_least: usize,
         _limit: usize,
     ) -> Result<Vec<DeleteFileVersion>> {
         Err(DuckLakeError::InvalidConfig(
             "listing a data file's delete files is not supported on this metadata backend"
+                .to_string(),
+        ))
+    }
+
+    /// Those of `snapshots` whose entry in the change ledger is of merging or rewriting files
+    /// alone, so that they changed no row. A merge that keeps deleted rows leaves the files
+    /// alone that begin at one. The default is unsupported: answering that there are none
+    /// would have such a file merged, and its rows reported as added.
+    fn get_upkeep_snapshots(&self, _snapshots: &[i64]) -> Result<HashSet<i64>> {
+        Err(DuckLakeError::InvalidConfig(
+            "telling snapshots that changed no row is not supported on this metadata backend"
                 .to_string(),
         ))
     }

@@ -5733,6 +5733,7 @@ impl MetadataWriter for DuckdbMetadataWriter {
         outputs: &[CompactionOutputFile],
         retirement: SourceRetirement,
     ) -> Result<CommitIds> {
+        crate::metadata_writer::refuse_output_deletes(outputs)?;
         if sources.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
                 "commit_compaction requires at least one source file".to_string(),
@@ -8533,6 +8534,7 @@ mod tests {
             file: DataFileInfo::new("merged.parquet", 45, 5),
             begin_snapshot: Some(first.snapshot_id),
             partial_max: Some(second.snapshot_id),
+            delete: None,
         };
         let commit = writer
             .commit_compaction(

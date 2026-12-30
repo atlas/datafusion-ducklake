@@ -58,12 +58,13 @@ use datafusion::physical_plan::{
 use futures::{StreamExt, TryStreamExt};
 
 use crate::column_rename::ColumnRenameExec;
-use crate::metadata_provider::DuckLakeTableFile;
+use crate::metadata_provider::{DeleteFileVersion, DuckLakeTableFile};
 use crate::metadata_writer::{
-    CompactionOutputFile, CompactionSourceFile, FoldedDeletes, MetadataWriter, RowIdStart,
-    SourceRetirement,
+    CompactionOutputFile, CompactionSourceFile, DataFileInfo, FoldedDeletes,
+    InlinedFlushDeleteFile, MetadataWriter, RowIdStart, SourceRetirement,
 };
 use crate::partition::PartitionSpec;
+use crate::path_resolver::resolve_path;
 use crate::row_id::EMBEDDED_SNAPSHOT_ID_COLUMN_NAME;
 use crate::sort::SortSpec;
 use crate::table::{
@@ -113,6 +114,45 @@ pub struct MergeOptions {
     /// Where a merge of a sorted table sorts: `None` sorts in the session's
     /// pool, as any DataFusion sort does. See [`SortOptions`].
     pub sort: Option<SortOptions>,
+    /// Merge a bin of fewer files than this only once it reaches
+    /// `target_file_size`; at least 2. A larger number lets files gather, so
+    /// that a merge's output is not written again for every few files that
+    /// join it.
+    pub min_merged_files: usize,
+    /// Merge files that have a delete file too, which official's merge leaves
+    /// for a rewrite. The merged file keeps the deleted rows, and a delete
+    /// file beside it says which snapshot deleted each, so snapshots and
+    /// change feeds from before the merge read as they did and need none of
+    /// the sources. A table whose rows are changed over and over otherwise
+    /// ends up with small files a merge passes by.
+    ///
+    /// Needs a catalog that lists a data file's delete files
+    /// ([`MetadataProvider::get_delete_file_versions`](crate::MetadataProvider::get_delete_file_versions)).
+    /// A source that has had more of them than one merge reads
+    /// ([`DELETE_FILES_READ`]) is left until they are folded
+    /// ([`DuckLakeTable::fold_delete_files`]), and so is one that has lost more
+    /// rows than one holds ([`DELETIONS_HELD`]).
+    ///
+    /// A change feed reports the same changes after it, but not in the same order: one that
+    /// is applied in order is read `ORDER BY snapshot_id`.
+    ///
+    /// A writer that keeps them
+    /// ([`MetadataWriter::keeps_deleted_rows`])
+    /// refuses a merge without this. [`MergeOptions::keeping_deleted_rows`] sets it.
+    pub keep_deleted_rows: bool,
+}
+
+impl MergeOptions {
+    /// A merge that keeps deleted rows ([`Self::keep_deleted_rows`]), of files under 32 MiB
+    /// alone, so that a large file is not written again for the small ones beside it.
+    #[must_use]
+    pub fn keeping_deleted_rows() -> Self {
+        Self {
+            target_file_size: 32 << 20,
+            keep_deleted_rows: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Memory a compaction's sort of a sorted table runs in, apart from the
@@ -142,6 +182,16 @@ pub struct SortOptions {
     pub batch_bytes: usize,
 }
 
+/// How many delete files a merge that keeps deleted rows reads at most.
+pub const DELETE_FILES_READ: usize = 4096;
+
+/// How many deletions a merge that keeps deleted rows, or a fold of one data file's delete
+/// files, holds at most, about 24 bytes each and outside the session's memory pool.
+pub const DELETIONS_HELD: usize = 4_000_000;
+
+/// How many sources' footers a merge reads at once.
+const FOOTERS_READ_AT_ONCE: usize = 16;
+
 /// Default [`MergeOptions::read_ahead_partitions`], and what a delete
 /// rewrite, which has no options, always reads ahead.
 const DEFAULT_READ_AHEAD_PARTITIONS: usize = 2;
@@ -157,6 +207,8 @@ impl Default for MergeOptions {
             min_file_size: 0,
             read_ahead_partitions: DEFAULT_READ_AHEAD_PARTITIONS,
             sort: None,
+            min_merged_files: 2,
+            keep_deleted_rows: false,
         }
     }
 }
@@ -231,14 +283,33 @@ impl CompactionResult {
     }
 }
 
+/// What [`DuckLakeTable::merge_bins`] found to merge.
+#[derive(Default)]
+struct MergeBins<'a> {
+    /// The sources of each merged file.
+    bins: Vec<Vec<&'a DuckLakeTableFile>>,
+    /// What each source's footer tells, by data file.
+    facts: HashMap<i64, MergeSourceFacts>,
+    /// The snapshot that deleted each deleted row, by its position, of each source that has
+    /// any, where they are kept.
+    deletions: HashMap<i64, Arc<HashMap<i64, i64>>>,
+}
+
 /// What a [`StagedCompaction`] commits.
 #[derive(Debug)]
 pub(crate) enum StagedChange {
+    /// Data files merged or rewritten.
+    Files {
+        sources: Vec<CompactionSourceFile>,
+        outputs: Vec<CompactionOutputFile>,
+        retirement: SourceRetirement,
+    },
     /// Delete files folded, each in the place of several.
     Deletes(Vec<FoldedDeletes>),
 }
 
 /// A compaction whose files are written and which no snapshot shows yet, from
+/// [`DuckLakeTable::stage_merge`], [`DuckLakeTable::stage_rewrite`] and
 /// [`DuckLakeTable::stage_delete_fold`].
 ///
 /// Writing the files takes long and committing them does not, so a caller that keeps
@@ -276,6 +347,56 @@ impl StagedCompaction {
         }
     }
 
+    /// Adds `sources` and, unless they hold no row, the file that takes their place.
+    fn add(&mut self, sources: Vec<CompactionSourceFile>, output: Option<CompactionOutputFile>) {
+        self.result.files_processed += sources.len();
+        if let Some(output) = &output {
+            self.result.files_created += 1;
+            self.result.rows_written += output.file.record_count;
+        }
+        if let StagedChange::Files {
+            sources: all,
+            outputs,
+            ..
+        } = &mut self.change
+        {
+            all.extend(sources);
+            outputs.extend(output);
+        }
+    }
+
+    /// Writes the delete file of `file`, a merged one, for its rows `deleted`: each a position
+    /// with the snapshot that deleted it. `None` where there are none.
+    async fn write_deletions(
+        &self,
+        table: &DuckLakeTable,
+        file: &DataFileInfo,
+        deleted: &[(i64, i64)],
+    ) -> Result<Option<InlinedFlushDeleteFile>> {
+        let dates = || deleted.iter().map(|(_, snapshot)| *snapshot);
+        let (Some(begin_snapshot), partial_max) = (dates().min(), dates().max()) else {
+            return Ok(None);
+        };
+        let path = resolve_path(table.table_path(), &file.path, file.path_is_relative)?;
+        let mut written = Vec::new();
+        let delete = self
+            .table_writer
+            .write_delete_file_with_snapshots(
+                &self.schema_name,
+                &self.table_name,
+                &path,
+                deleted,
+                &mut written,
+            )
+            .await?;
+        Ok(Some(InlinedFlushDeleteFile {
+            delete,
+            begin_snapshot,
+            partial_max,
+            end_snapshot: None,
+        }))
+    }
+
     /// What committing it does. [`CompactionResult::did_work`] is false when there is
     /// nothing to commit.
     #[must_use]
@@ -285,6 +406,19 @@ impl StagedCompaction {
 
     fn files(&self) -> Vec<(String, bool)> {
         match &self.change {
+            StagedChange::Files {
+                outputs,
+                ..
+            } => outputs
+                .iter()
+                .flat_map(|output| {
+                    let delete = output.delete.as_ref().map(|delete| &delete.delete);
+                    let delete = delete.map(|file| (file.path.clone(), file.path_is_relative));
+                    [(output.file.path.clone(), output.file.path_is_relative)]
+                        .into_iter()
+                        .chain(delete)
+                })
+                .collect(),
             StagedChange::Deletes(folds) => folds
                 .iter()
                 .map(|fold| &fold.delete.delete)
@@ -300,18 +434,38 @@ impl StagedCompaction {
             return Ok(self.result);
         }
         let committed = match &self.change {
+            StagedChange::Files {
+                sources,
+                outputs,
+                retirement,
+            } => self
+                .metadata
+                .commit_compaction(
+                    self.table_id,
+                    self.base_snapshot,
+                    sources,
+                    outputs,
+                    *retirement,
+                )
+                // This commit does not tell on every backend whether a failure rolled it
+                // back; a refusal, of a guard or for a conflict, comes before its `COMMIT`.
+                .map_err(|error| {
+                    let refused = matches!(error, DuckLakeError::Conflict(_))
+                        || crate::table_writer::commit_refused(&error);
+                    (refused, error)
+                })
+                .map(|_| ()),
             StagedChange::Deletes(folds) => self
                 .metadata
                 .commit_folded_deletes(self.table_id, self.base_snapshot, folds)
                 .map_err(|error| {
-                    (
-                        crate::table_writer::commit_definitely_rolled_back(&error),
-                        error,
-                    )
-                }),
+                    let rolled_back = crate::table_writer::commit_definitely_rolled_back(&error);
+                    (rolled_back, error)
+                })
+                .map(|_| ()),
         };
         match committed {
-            Ok(_) => Ok(self.result),
+            Ok(()) => Ok(self.result),
             Err((rolled_back, error)) => {
                 if rolled_back {
                     self.discard().await;
@@ -446,10 +600,33 @@ struct CompactionSourceExec {
     /// masked here, so a plan over many files holds only those of the files
     /// being read. `None` when the file has none, as a merge source.
     deletes: Option<Arc<RewriteDeletes>>,
+    /// The snapshot that deleted each of this file's deleted rows, by position, for a merge
+    /// that keeps them: they are then rows as the others, and one more column at the end
+    /// ([`DELETED_AT`]) says when each was deleted. `None` leaves that column out.
+    deletions: Option<Arc<HashMap<i64, i64>>>,
     properties: Arc<PlanProperties>,
 }
 
 impl CompactionSourceExec {
+    /// Keep the source's deleted rows and say in one more column when each was deleted
+    /// ([`Self::deletions`]).
+    fn keeping_deleted(mut self, deletions: Option<Arc<HashMap<i64, i64>>>) -> Self {
+        if deletions.is_none() {
+            return self;
+        }
+        let mut fields: Vec<Arc<Field>> = self.schema.fields().iter().cloned().collect();
+        fields.push(Arc::new(Field::new(DELETED_AT, DataType::Int64, true)));
+        self.schema = Arc::new(Schema::new(fields));
+        self.deletions = deletions;
+        self.properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&self.schema)),
+            self.properties.output_partitioning().clone(),
+            self.properties.emission_type,
+            self.properties.boundedness,
+        ));
+        self
+    }
+
     /// Mask the source's rows with `deletes`.
     fn with_deletes(mut self, deletes: Option<Arc<RewriteDeletes>>) -> Self {
         self.deletes = deletes;
@@ -485,6 +662,7 @@ impl CompactionSourceExec {
             origin,
             observed_max_origin,
             deletes: None,
+            deletions: None,
             properties,
         }
     }
@@ -546,7 +724,8 @@ impl ExecutionPlan for CompactionSourceExec {
                 self.origin,
                 Arc::clone(&self.observed_max_origin),
             )
-            .with_deletes(self.deletes.clone()),
+            .with_deletes(self.deletes.clone())
+            .keeping_deleted(self.deletions.clone()),
         ))
     }
 
@@ -566,6 +745,7 @@ impl ExecutionPlan for CompactionSourceExec {
         let schema = Arc::clone(&self.schema);
         let origin = self.origin;
         let observed_max_origin = Arc::clone(&self.observed_max_origin);
+        let deletions = self.deletions.clone();
         let stream = input
             .map(move |batch| -> DataFusionResult<Option<RecordBatch>> {
                 let batch = batch?;
@@ -573,8 +753,8 @@ impl ExecutionPlan for CompactionSourceExec {
                 // to select with, no assignments to apply.
                 let Some(RewrittenBatch {
                     batch,
+                    positions,
                     origin_snapshots,
-                    ..
                 }) = rewrite_scanned_batch(
                     &physical_schema,
                     &rewrite_schema,
@@ -617,6 +797,10 @@ impl ExecutionPlan for CompactionSourceExec {
                     }
                     columns.push(origins);
                 }
+                if let Some(deletions) = &deletions {
+                    let dates = positions.iter().map(|at| deletions.get(at).copied());
+                    columns.push(Arc::new(dates.collect::<Int64Array>()));
+                }
                 Ok(Some(RecordBatch::try_new(Arc::clone(&schema), columns)?))
             })
             .try_filter_map(|batch| std::future::ready(Ok(batch)));
@@ -642,6 +826,41 @@ fn live_rows(
     })
     .try_flatten();
     Box::pin(RecordBatchStreamAdapter::new(schema, rows))
+}
+
+/// The column a merge that keeps deleted rows carries through its scan and sort: the
+/// snapshot that deleted the row, or null. It is taken off again before the file is written
+/// ([`noting_deletions`]), and none of a table's columns can have its name.
+const DELETED_AT: &str = "_ducklake_internal_deleted_at";
+
+/// `stream` without its last column, [`DELETED_AT`], which is noted in `noted` instead: the
+/// position each deleted row takes in the stream, so in the file written from it, with the
+/// snapshot that deleted it.
+fn noting_deletions(
+    stream: SendableRecordBatchStream,
+    noted: Arc<std::sync::Mutex<Vec<(i64, i64)>>>,
+) -> SendableRecordBatchStream {
+    let kept: Vec<usize> = (0..stream.schema().fields().len() - 1).collect();
+    let schema = Arc::new(Schema::new(stream.schema().fields()[..kept.len()].to_vec()));
+    let mut start = 0i64;
+    let stream = stream.map(move |batch| {
+        let batch = batch?;
+        let dates = batch
+            .column(kept.len())
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| DataFusionError::Internal(format!("{DELETED_AT} is not Int64")))?;
+        let dated = (start..)
+            .zip(dates.iter())
+            .filter_map(|(position, date)| Some((position, date?)));
+        noted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(dated);
+        start += batch.num_rows() as i64;
+        Ok(batch.project(&kept)?)
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
 
 /// Pull from `stream` until the first batch that carries rows, then hand back
@@ -1479,6 +1698,259 @@ impl DuckLakeTable {
         crate::partition::hive_subpath(&[], values)
     }
 
+    /// The first of `files`, in order, that `opts` can merge by what the catalog tells of
+    /// them, `opts.max_merged_files` at most and none of `passed`, to which those that
+    /// cannot be merged are added; and the delete files of each that has any, in the order
+    /// they applied, where deleted rows are kept.
+    #[allow(clippy::type_complexity)]
+    fn mergeable<'a>(
+        &self,
+        files: &[&'a DuckLakeTableFile],
+        passed: &mut HashSet<i64>,
+        opts: &MergeOptions,
+    ) -> Result<(
+        Vec<&'a DuckLakeTableFile>,
+        HashMap<i64, Vec<DeleteFileVersion>>,
+    )> {
+        let files: Vec<&DuckLakeTableFile> = files
+            .iter()
+            .copied()
+            .filter(|file| !passed.contains(&file.data_file_id))
+            .collect();
+        let current: HashSet<i64> = self.column_ids().into_iter().collect();
+        let mut loses: HashMap<Option<i64>, bool> = HashMap::new();
+        let mut mergeable: Vec<&DuckLakeTableFile> = Vec::new();
+        let mut histories = HashMap::new();
+        let (mut unread, mut unheld) = (DELETE_FILES_READ, DELETIONS_HELD as i64);
+        for files in files.chunks(opts.max_merged_files.max(1)) {
+            let room = opts.max_merged_files.saturating_sub(mergeable.len());
+            if room == 0 || unread == 0 {
+                break;
+            }
+            // A merged file has the table's columns as they are now. Of one dropped since,
+            // the values would go with the source that holds them, though the snapshots
+            // before still show them. A file's own columns need not say so: one added
+            // without field ids has none to tell by.
+            let mut found = Vec::with_capacity(files.len());
+            for file in files {
+                let Some(at) = file.begin_snapshot else {
+                    continue;
+                };
+                let loses = match loses.get(&file.schema_version) {
+                    Some(loses) => *loses,
+                    None => {
+                        let columns = self.provider().get_table_structure(self.table_id(), at)?;
+                        let lost = columns
+                            .iter()
+                            .flat_map(|column| {
+                                std::iter::once(&column.column_id).chain(&column.nested_column_ids)
+                            })
+                            .any(|id| !current.contains(id));
+                        *loses.entry(file.schema_version).or_insert(lost)
+                    },
+                };
+                if loses {
+                    passed.insert(file.data_file_id);
+                } else {
+                    found.push(*file);
+                }
+            }
+            if opts.keep_deleted_rows {
+                // What a rewrite wrote begins at the rewrite's own snapshot, which changed no
+                // row. A merge would give its rows that snapshot as their origin, and a
+                // change feed would report them as added there. Official's merge does, so
+                // only one that keeps deleted rows, which is for tables whose feeds are read,
+                // passes them by.
+                let begins: Vec<i64> = found.iter().filter_map(|f| f.begin_snapshot).collect();
+                let upkeep = self.upkeep_snapshots(&begins)?;
+                let ids: Vec<i64> = found.iter().map(|file| file.data_file_id).collect();
+                let versions = self.delete_file_versions(Some(&ids), None, 1, unread)?;
+                // The listing is by data file, so what a limit cut is of the last one named,
+                // and of those after it: they wait for another merge, but for one no merge
+                // reads whole.
+                let cut = match versions.last() {
+                    Some(last) if versions.len() == unread => last.data_file_id,
+                    _ => i64::MAX,
+                };
+                if versions.len() == DELETE_FILES_READ && versions[0].data_file_id == cut {
+                    passed.insert(cut);
+                }
+                unread -= versions.len();
+                let mut listed: HashMap<i64, Vec<DeleteFileVersion>> = HashMap::new();
+                for version in versions {
+                    listed
+                        .entry(version.data_file_id)
+                        .or_default()
+                        .push(version);
+                }
+                found.retain(|file| {
+                    let id = file.data_file_id;
+                    if id >= cut {
+                        return false;
+                    }
+                    let versions = listed.remove(&id).unwrap_or_default();
+                    let last = versions.last();
+                    let deletes = last.map_or(0, |last| last.delete_count);
+                    // One whose deletions ended has none now that a merged file could date,
+                    // and one changed since the table was read is left to a later merge.
+                    if file.begin_snapshot.is_none_or(|at| upkeep.contains(&at))
+                        || last.map(|last| last.delete_file_id) != file.delete_file_id
+                        || deletes > DELETIONS_HELD as i64
+                    {
+                        passed.insert(id);
+                        return false;
+                    }
+                    if deletes > unheld {
+                        return false;
+                    }
+                    unheld -= deletes;
+                    if !versions.is_empty() {
+                        histories.insert(id, versions);
+                    }
+                    true
+                });
+            }
+            mergeable.extend(found.into_iter().take(room));
+        }
+        Ok((mergeable, histories))
+    }
+
+    /// The files of `files`, in order, that `opts` merges, those of each merged file
+    /// together, with what their footers and their delete files tell of them.
+    ///
+    /// The merged output is written at the table's CURRENT schema, so a source carrying a
+    /// column dropped since it was written is left out, and where deleted rows are kept, one
+    /// whose footer does not say which columns it carries. So is one the catalog calls partial
+    /// that does not physically carry the `_ducklake_internal_snapshot_id` column its rows'
+    /// origins live in: the catalog and the file disagree about the file's own history, and
+    /// the read path already refuses such a file below `partial_max`
+    /// (`build_exec_for_partial_file`); merging it would carry that disagreement into a new
+    /// file and remove the evidence. Those files are left uncompacted rather than silently
+    /// losing data or lineage. Settled before anything is written, so a table with only such
+    /// files stays a pure no-op.
+    async fn merge_bins<'a>(
+        &self,
+        state: &dyn Session,
+        files: &[&'a DuckLakeTableFile],
+        opts: &MergeOptions,
+    ) -> Result<MergeBins<'a>> {
+        let bytes = |file: &DuckLakeTableFile| file.file.file_size_bytes.max(0) as u64;
+        let gathered = |bin: &[&DuckLakeTableFile]| {
+            bin.len() >= opts.min_merged_files.max(2)
+                || (bin.len() >= 2
+                    && bin.iter().map(|file| bytes(file)).sum::<u64>() >= opts.target_file_size)
+        };
+        let group = |file: &DuckLakeTableFile| (file.schema_version, partition_key(file));
+        // What cannot be merged takes no place under a limit from what can, however many
+        // files that is: they are passed over, and others found, until some are merged.
+        let mut passed = HashSet::new();
+        loop {
+            let already = passed.len();
+            let (candidates, mut deleted_by) = self.mergeable(files, &mut passed, opts)?;
+            // Bin-pack within each (schema-version, partition) run. Merging across partitions
+            // would produce a file that belongs to no single partition — unprunable, and
+            // unrepresentable in `ducklake_file_partition_value`.
+            let mut merge = MergeBins::default();
+            let mut i = 0;
+            while i < candidates.len() {
+                let run = group(candidates[i]);
+                let mut running: u64 = 0;
+                let mut bin: Vec<&DuckLakeTableFile> = Vec::new();
+                while i < candidates.len() && group(candidates[i]) == run {
+                    bin.push(candidates[i]);
+                    running += bytes(candidates[i]);
+                    i += 1;
+                    if running >= opts.target_file_size {
+                        break;
+                    }
+                }
+                if gathered(&bin) {
+                    merge.bins.push(bin);
+                }
+            }
+            // Built before they are run: a stream that makes each as it goes leaves this
+            // future `Send` for one lifetime alone, which no caller that spawns it can use.
+            let facts: Vec<_> = merge
+                .bins
+                .iter()
+                .flatten()
+                .map(|tf| async {
+                    let facts = self.merge_source_facts(state, &tf.file).await?;
+                    Ok::<_, DuckLakeError>((tf.data_file_id, facts))
+                })
+                .collect();
+            merge.facts = futures::stream::iter(facts)
+                .buffer_unordered(FOOTERS_READ_AT_ONCE)
+                .try_collect()
+                .await?;
+            for bin in &mut merge.bins {
+                let mut kept = Vec::with_capacity(bin.len());
+                for tf in std::mem::take(bin) {
+                    let facts = merge.facts.get(&tf.data_file_id);
+                    let embeds = facts.is_some_and(|facts| facts.has_embedded_snapshot);
+                    let drops = facts.map_or(Some(true), |facts| facts.drops_current_columns);
+                    if drops.unwrap_or(opts.keep_deleted_rows) {
+                        passed.insert(tf.data_file_id);
+                        continue;
+                    }
+                    if tf.partial_max.is_some() && !embeds {
+                        tracing::warn!(
+                            file = %tf.file.path,
+                            partial_max = ?tf.partial_max,
+                            "leaving a file out of a merge: the catalog records it as partial \
+                             but it carries no embedded snapshot-id column"
+                        );
+                        passed.insert(tf.data_file_id);
+                        continue;
+                    }
+                    if tf.partial_max.is_some_and(|pm| self.base_snapshot() < pm) {
+                        // A partial source's rows are ALL visible only at a snapshot at or
+                        // above its `partial_max`, and a merge reads every row of its
+                        // sources: a handle opened below that would fold rows it cannot see
+                        // into the output and commit them against a base that never held
+                        // them.
+                        tracing::warn!(
+                            file = %tf.file.path,
+                            partial_max = ?tf.partial_max,
+                            base_snapshot = self.base_snapshot(),
+                            "leaving a file out of a merge: this table is opened below the \
+                             snapshot its rows reach; re-open at the current snapshot"
+                        );
+                        passed.insert(tf.data_file_id);
+                        continue;
+                    }
+                    // When each deleted row of a source was deleted, by its position. A
+                    // source whose delete files do not say so is left out.
+                    if let Some(versions) = deleted_by.remove(&tf.data_file_id) {
+                        let Some(dated) = self.dated_deletions(state, &versions).await? else {
+                            passed.insert(tf.data_file_id);
+                            continue;
+                        };
+                        let dated = Arc::new(dated.into_iter().collect());
+                        merge.deletions.insert(tf.data_file_id, dated);
+                    }
+                    kept.push(tf);
+                }
+                *bin = kept;
+            }
+            merge.bins.retain(|bin| gathered(bin));
+            if !merge.bins.is_empty() {
+                return Ok(merge);
+            }
+            // Nor can what is too few to merge, but for those of the last run, which the
+            // limit may have parted from the rest of theirs.
+            let last = candidates.last().map(|file| group(file));
+            let others = candidates.iter().filter(|file| Some(group(file)) != last);
+            passed.extend(others.map(|file| file.data_file_id));
+            if passed.len() == already {
+                passed.extend(candidates.iter().map(|file| file.data_file_id));
+            }
+            if passed.len() == already {
+                return Ok(merge);
+            }
+        }
+    }
+
     /// Merge several small adjacent data files of this table into fewer larger
     /// ones, committing the new layout in ONE snapshot.
     ///
@@ -1490,7 +1962,8 @@ impl DuckLakeTable {
     /// bin-packed in official DuckLake's candidate order (`begin_snapshot`,
     /// `row_id_start`, `data_file_id`) until a bin reaches `target_file_size`;
     /// only bins of two or more files are merged. Delete-bearing files are
-    /// deliberately left to [`rewrite_data_files`](Self::rewrite_data_files).
+    /// deliberately left to [`rewrite_data_files`](Self::rewrite_data_files),
+    /// unless deleted rows are kept ([`MergeOptions::keep_deleted_rows`]).
     ///
     /// A merged file inherits its sources' `partition_id` and partition values and
     /// lands in their Hive directory: every file in a bin shares one partition, so
@@ -1517,9 +1990,8 @@ impl DuckLakeTable {
     /// into the output instead of being replaced by one file-level
     /// `begin_snapshot`. Merging a partial source requires this table to be
     /// opened at a snapshot at or above its `partial_max` (all its rows must be
-    /// visible to the handle doing the merge); that is an error, while a bin
-    /// whose catalog calls a source partial that carries no such column is
-    /// skipped.
+    /// visible to the handle doing the merge); one that is not, and one the
+    /// catalog calls partial that carries no such column, is left as it is.
     ///
     /// Returns no-op metrics (and commits no snapshot) when nothing qualifies.
     /// Errors if the table is read-only (open the catalog with a writer) or if a
@@ -1546,20 +2018,20 @@ impl DuckLakeTable {
             .await?
         {
             Some((flushed, snapshot)) => {
-                let mut result = flushed.merge_adjacent_files_planned(state, opts).await?;
+                let mut result = flushed.stage_merge(state, opts).await?.commit().await?;
                 result.inlined_flush_snapshot = Some(snapshot);
                 Ok(result)
             },
-            None => self.merge_adjacent_files_planned(state, opts).await,
+            None => self.stage_merge(state, opts).await?.commit().await,
         }
     }
 
-    /// [`Self::merge_adjacent_files`] after its flush step.
-    async fn merge_adjacent_files_planned(
+    /// [`Self::merge_adjacent_files`] up to its commit, without its flush of inlined data.
+    pub async fn stage_merge(
         &self,
         state: &dyn Session,
         opts: MergeOptions,
-    ) -> Result<CompactionResult> {
+    ) -> Result<StagedCompaction> {
         let writer = self.writer().ok_or_else(|| {
             DuckLakeError::InvalidConfig(
                 "merge_adjacent_files: table is read-only; open the catalog with a writer"
@@ -1571,8 +2043,34 @@ impl DuckLakeTable {
         })?;
         crate::inlined_flush::refuse_encrypted_catalog(writer.as_ref(), "merge_adjacent_files")?;
         self.write_options().validate()?;
+        if writer.keeps_deleted_rows() && !opts.keep_deleted_rows {
+            return Err(DuckLakeError::InvalidConfig(
+                "a merge on this catalog keeps deleted rows: set \
+                 `MergeOptions::keep_deleted_rows`, as `MergeOptions::keeping_deleted_rows` does"
+                    .to_string(),
+            ));
+        }
+        // Compaction inherits the table's write options, exactly as the insert path does
+        // (`insert_exec.rs`). It re-encodes data that already exists, so writing with the
+        // format defaults does not merely fail to optimise — it *undoes* the settings the
+        // data was written with. A table written LZ4 with a bounded row group comes back
+        // uncompressed and, below a million rows, as a single row group nothing can prune
+        // into.
+        //
+        // Official DuckLake has no such gap: its compaction builds its copy options through
+        // the same `DuckLakeInsert::GetCopyOptions` inserts use, so a merged file inherits
+        // the catalog's configured `parquet_compression` / `parquet_compression_level`
+        // (`ducklake_compaction_functions.cpp:655`, `ducklake_insert.cpp:511`). Taking them
+        // from the table rather than from a per-call option keeps that single source of
+        // truth: one catalog setting, both paths.
+        let object_store = state
+            .runtime_env()
+            .object_store(self.object_store_url().as_ref())?;
+        let table_writer = DuckLakeTableWriter::new(Arc::clone(writer), object_store)?
+            .with_options(&self.write_options);
+        let mut staged = StagedCompaction::new(self, table_writer, schema_name);
         if !self.write_options().auto_compact.unwrap_or(true) {
-            return Ok(CompactionResult::empty());
+            return Ok(staged);
         }
 
         // Candidates: live, delete-free, below-target files with a known origin
@@ -1594,10 +2092,13 @@ impl DuckLakeTable {
         let mut candidates: Vec<&DuckLakeTableFile> = table_files
             .iter()
             .filter(|f| {
-                f.delete_file_id.is_none()
+                (f.delete_file_id.is_none() || opts.keep_deleted_rows)
                     // Removing a source with inlined deletes would erase its masked rows
                     // from every snapshot while leaving metadata that points at the file.
                     && !inlined_deletes.contains_key(&f.data_file_id)
+                    // A file another program wrote is told apart by its columns' names, which
+                    // a later snapshot may give to other columns.
+                    && (f.file.mapping_id.is_none() || !opts.keep_deleted_rows)
                     && f.begin_snapshot.is_some()
                     && f.schema_version.is_some()
                     && (f.file.file_size_bytes as u64) >= opts.min_file_size
@@ -1623,130 +2124,16 @@ impl DuckLakeTable {
                 f.data_file_id,
             )
         });
-        candidates.truncate(opts.max_merged_files);
-
-        // Bin-pack within each (schema-version, partition) run; only bins of >= 2
-        // files merge. Merging across partitions would produce a file that belongs
-        // to no single partition — unprunable, and unrepresentable in
-        // `ducklake_file_partition_value`.
-        let mut bins: Vec<Vec<&DuckLakeTableFile>> = Vec::new();
-        let mut i = 0;
-        while i < candidates.len() {
-            let version = candidates[i].schema_version;
-            let partition = partition_key(candidates[i]);
-            let mut running: u64 = 0;
-            let mut bin: Vec<&DuckLakeTableFile> = Vec::new();
-            while i < candidates.len()
-                && candidates[i].schema_version == version
-                && partition_key(candidates[i]) == partition
-            {
-                bin.push(candidates[i]);
-                running += candidates[i].file.file_size_bytes as u64;
-                i += 1;
-                if running >= opts.target_file_size {
-                    break;
-                }
-            }
-            if bin.len() >= 2 {
-                bins.push(bin);
-            }
-        }
+        let MergeBins {
+            bins,
+            facts: source_facts,
+            deletions,
+        } = self.merge_bins(state, &candidates, &opts).await?;
         if bins.is_empty() {
-            return Ok(CompactionResult::empty());
+            return Ok(staged);
         }
+        writer.require_mergeable(self.table_id())?;
 
-        // A partial source's rows are ALL visible only at a snapshot at or above
-        // its `partial_max`, and a merge reads every live row of its sources. A
-        // handle pinned below that would fold rows the handle itself cannot see
-        // into a new output, and commit them against a base snapshot that never
-        // contained them. Refuse loudly rather than compact from a historical
-        // handle: the caller wants a head handle.
-
-        // Safety, from each source's parquet footer:
-        //
-        // - The merged output is written at the table's CURRENT schema, so a
-        //   source carrying a column dropped since it was written would lose that
-        //   column's data (and its source is then removed).
-        // - A source the catalog calls partial must physically carry the
-        //   `_ducklake_internal_snapshot_id` column its rows' origins live in.
-        //   Without it the catalog and the file disagree about the file's own
-        //   history, and the read path already refuses such a file below
-        //   `partial_max` (`build_exec_for_partial_file`); merging it would carry
-        //   that disagreement into a new file and remove the evidence.
-        //
-        // Either way the bin is dropped entirely — those files are left
-        // uncompacted rather than silently losing data or lineage. (The common
-        // case — files at the current schema, or an older schema that only ADDED
-        // columns — is unaffected.) Settled before anything else, so a table with
-        // only such bins stays a pure no-op.
-        //
-        // The facts are kept because the per-bin planning below needs
-        // `has_embedded_snapshot` again, and re-asking would re-walk the footers.
-        let mut source_facts: HashMap<i64, MergeSourceFacts> = HashMap::new();
-        let mut viable: Vec<Vec<&DuckLakeTableFile>> = Vec::with_capacity(bins.len());
-        for bin in bins {
-            let mut mergeable = true;
-            for tf in &bin {
-                let facts = self.merge_source_facts(state, &tf.file).await?;
-                source_facts.insert(tf.data_file_id, facts);
-                if facts.drops_current_columns {
-                    mergeable = false;
-                } else if tf.partial_max.is_some() && !facts.has_embedded_snapshot {
-                    tracing::warn!(
-                        file = %tf.file.path,
-                        partial_max = ?tf.partial_max,
-                        "skipping merge bin: the catalog records this file as partial but it \
-                         carries no embedded snapshot-id column"
-                    );
-                    mergeable = false;
-                } else if tf.partial_max.is_some_and(|pm| self.base_snapshot() < pm) {
-                    // A handle opened below the file's reach would fold rows it
-                    // cannot see into the output and commit them against a base
-                    // that never held them. Cost the bin rather than the sweep:
-                    // a compactor on a slightly stale handle should still make
-                    // progress on everything else, which is the failure this
-                    // branch exists to end.
-                    tracing::warn!(
-                        file = %tf.file.path,
-                        partial_max = ?tf.partial_max,
-                        base_snapshot = self.base_snapshot(),
-                        "skipping merge bin: this table is opened below the snapshot the \
-                         source's rows reach; re-open at the current snapshot to merge it"
-                    );
-                    mergeable = false;
-                }
-                if !mergeable {
-                    break;
-                }
-            }
-            if mergeable {
-                viable.push(bin);
-            }
-        }
-        let bins = viable;
-        if bins.is_empty() {
-            return Ok(CompactionResult::empty());
-        }
-
-        let object_store = state
-            .runtime_env()
-            .object_store(self.object_store_url().as_ref())?;
-        // Inherit the table's write options, exactly as the insert path does
-        // (`insert_exec.rs`). Compaction re-encodes data that already exists, so
-        // writing with the format defaults does not merely fail to optimise — it
-        // *undoes* the settings the data was written with. A table written LZ4
-        // with a bounded row group comes back uncompressed and, below a million
-        // rows, as a single row group nothing can prune into.
-        //
-        // Official DuckLake has no such gap: its compaction builds its copy
-        // options through the same `DuckLakeInsert::GetCopyOptions` inserts use,
-        // so a merged file inherits the catalog's configured
-        // `parquet_compression` / `parquet_compression_level`
-        // (`ducklake_compaction_functions.cpp:655`, `ducklake_insert.cpp:511`).
-        // Taking them from the table rather than from a per-call option keeps
-        // that single source of truth: one catalog setting, both paths.
-        let table_writer = DuckLakeTableWriter::new(Arc::clone(writer), object_store)?
-            .with_options(&self.write_options);
         let column_ids = self.column_ids();
         let top_level_column_ids = self.top_level_column_ids();
         let physical_schema = self.physical_schema();
@@ -1765,11 +2152,11 @@ impl DuckLakeTable {
         // merged file carries comes from its sources, not from this.
         let live_partition_spec = self.live_partition_spec()?;
 
-        let mut sources: Vec<CompactionSourceFile> = Vec::new();
-        let mut outputs: Vec<CompactionOutputFile> = Vec::new();
-        let mut files_processed = 0usize;
-        let mut rows_written = 0i64;
-
+        staged.change = StagedChange::Files {
+            sources: Vec::new(),
+            outputs: Vec::new(),
+            retirement: SourceRetirement::Remove,
+        };
         for bin in &bins {
             // Every source's snapshot bounds are catalog metadata, so the shape
             // of the output is settled before a single row is read.
@@ -1827,6 +2214,10 @@ impl DuckLakeTable {
             // is what makes the single scan possible — the same shape official
             // DuckLake compaction uses.
             let mut leaves: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(bin.len());
+            let mut sources = Vec::with_capacity(bin.len());
+            let keeps_deleted = bin
+                .iter()
+                .any(|tf| deletions.contains_key(&tf.data_file_id));
             for (tf, begin) in bin.iter().zip(&range_mins) {
                 // One fact — does this file physically carry the embedded column
                 // — decides both the scan's projection and where the exec reads
@@ -1840,26 +2231,38 @@ impl DuckLakeTable {
                 } else {
                     OriginSource::Constant(*begin)
                 });
+                // A source's deleted rows are kept, so it is read as though it had no delete
+                // file.
+                let whole = DuckLakeTableFile {
+                    delete_file: None,
+                    delete_file_id: None,
+                    ..(*tf).clone()
+                };
                 let scan = self
                     .build_update_scan_with_snapshot(
                         state,
-                        tf,
+                        &whole,
                         source_embeds_origins,
                         inlined_deletes.get(&tf.data_file_id),
                         None,
                     )
                     .await?;
-                leaves.push(Arc::new(CompactionSourceExec::new(
-                    Arc::new(scan),
-                    Arc::clone(&physical_schema),
-                    origin,
-                    Arc::clone(&observed_max_origin),
-                )));
+                leaves.push(Arc::new(
+                    CompactionSourceExec::new(
+                        Arc::new(scan),
+                        Arc::clone(&physical_schema),
+                        origin,
+                        Arc::clone(&observed_max_origin),
+                    )
+                    .keeping_deleted(
+                        keeps_deleted
+                            .then(|| deletions.get(&tf.data_file_id).cloned().unwrap_or_default()),
+                    ),
+                ));
                 sources.push(CompactionSourceFile {
                     data_file_id: tf.data_file_id,
-                    delete_file_id: None,
+                    delete_file_id: tf.delete_file_id,
                 });
-                files_processed += 1;
             }
 
             // Fresh plan state each time: a scan executed once hands its
@@ -1900,7 +2303,14 @@ impl DuckLakeTable {
                 },
             };
             let Some(merged) = merged else {
+                staged.add(sources, None);
                 continue;
+            };
+            let noted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let merged = if keeps_deleted {
+                noting_deletions(merged, Arc::clone(&noted))
+            } else {
+                merged
             };
             // Every file in the bin shares one partition identity (that is the
             // grouping key), so the merged output inherits it: same Hive directory,
@@ -1917,7 +2327,8 @@ impl DuckLakeTable {
                         bin[0],
                     )
                 });
-            let mut file = table_writer
+            let mut file = staged
+                .table_writer
                 .write_compacted_file_stream(
                     schema_name,
                     self.table_name(),
@@ -1929,19 +2340,42 @@ impl DuckLakeTable {
                     subpath.as_deref(),
                 )
                 .await?;
+            let deleted = std::mem::take(
+                &mut *noted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            // The merged file holds every row its sources do, and as many deleted ones: a
+            // commit that removes the sources may lose neither. It also closes the range a
+            // carried `row_id_start` begins.
+            let rows: Option<i64> = bin.iter().map(|tf| tf.max_row_count).sum();
+            let marked: usize = bin
+                .iter()
+                .filter_map(|tf| deletions.get(&tf.data_file_id))
+                .map(|dated| dated.len())
+                .sum();
+            if rows.is_some_and(|rows| rows != file.record_count) || marked != deleted.len() {
+                let error = DuckLakeError::Internal(format!(
+                    "a merge wrote {} rows, {} of them deleted, and its sources hold {rows:?} \
+                     and {marked}",
+                    file.record_count,
+                    deleted.len()
+                ));
+                staged.add(sources, Some(CompactionOutputFile::of(file)));
+                staged.discard().await;
+                return Err(error);
+            }
             if let Some(start) = carried_row_id_start {
-                // The count closes the range: the file holds exactly as many
-                // rows as the sources' ranges cover.
-                let expected: i64 = bin.iter().filter_map(|tf| tf.max_row_count).sum();
-                if file.record_count != expected {
-                    return Err(DuckLakeError::Internal(format!(
-                        "rowid-adjacent merge wrote {} rows, its sources hold {expected}",
-                        file.record_count
-                    )));
-                }
                 file.row_id_start = RowIdStart::Preserved(start);
             }
-            rows_written += file.record_count;
+            let delete = match staged.write_deletions(self, &file, &deleted).await {
+                Ok(delete) => delete,
+                Err(error) => {
+                    staged.add(sources, Some(CompactionOutputFile::of(file)));
+                    staged.discard().await;
+                    return Err(error);
+                },
+            };
             let file = match partition_id {
                 Some(pid) => file.with_partition(pid, partition_value_pairs(&partition_values)),
                 None => file,
@@ -1949,36 +2383,17 @@ impl DuckLakeTable {
             // Read after the write has drained the stream: the bound the
             // catalog claimed, raised to whatever the merge actually emitted.
             let partial_max = partial.then(|| observed_max_origin.load(Ordering::Relaxed));
-            outputs.push(CompactionOutputFile {
-                file,
-                partial_max,
-                begin_snapshot: min_origin,
-            });
+            staged.add(
+                sources,
+                Some(CompactionOutputFile {
+                    file,
+                    partial_max,
+                    begin_snapshot: min_origin,
+                    delete,
+                }),
+            );
         }
-
-        if sources.is_empty() {
-            return Ok(CompactionResult::empty());
-        }
-        if let Err(error) = writer.commit_compaction(
-            self.table_id(),
-            self.base_snapshot(),
-            &sources,
-            &outputs,
-            SourceRetirement::Remove,
-        ) {
-            let files = outputs
-                .iter()
-                .map(|output| (output.file.path.as_str(), output.file.path_is_relative));
-            return Err(table_writer
-                .release_refused_files(schema_name, self.table_name(), error, files)
-                .await);
-        }
-        Ok(CompactionResult {
-            files_processed,
-            files_created: outputs.len(),
-            rows_written,
-            inlined_flush_snapshot: None,
-        })
+        Ok(staged)
     }
 
     /// Rewrite data files whose deleted fraction is at least
@@ -2011,11 +2426,11 @@ impl DuckLakeTable {
             .await?
         {
             Some((flushed, snapshot)) => {
-                let mut result = flushed.rewrite_data_files_planned(state, opts).await?;
+                let mut result = flushed.stage_rewrite(state, opts).await?.commit().await?;
                 result.inlined_flush_snapshot = Some(snapshot);
                 Ok(result)
             },
-            None => self.rewrite_data_files_planned(state, opts).await,
+            None => self.stage_rewrite(state, opts).await?.commit().await,
         }
     }
 
@@ -2158,16 +2573,13 @@ impl DuckLakeTable {
         Ok(Some((now - timestamp).to_std().unwrap_or_default()))
     }
 
-    /// [`Self::rewrite_data_files`] after its flush step.
-    async fn rewrite_data_files_planned(
+    /// [`Self::rewrite_data_files`] up to its commit, without its flush of inlined data.
+    pub async fn stage_rewrite(
         &self,
         state: &dyn Session,
         mut opts: RewriteOptions,
-    ) -> Result<CompactionResult> {
+    ) -> Result<StagedCompaction> {
         self.write_options().validate()?;
-        if !self.write_options().auto_compact.unwrap_or(true) {
-            return Ok(CompactionResult::empty());
-        }
         if opts.delete_threshold == RewriteOptions::default().delete_threshold {
             opts.delete_threshold = self
                 .write_options()
@@ -2194,12 +2606,13 @@ impl DuckLakeTable {
         let object_store = state
             .runtime_env()
             .object_store(self.object_store_url().as_ref())?;
-        // Inherit the table's write options, for the reasons given in
-        // `merge_adjacent_files`. A rewrite re-encodes just as a merge does, so
-        // it has to carry them too — the two writer constructions are the only
-        // places in this crate that could silently disagree about it.
+        // Inherit the table's write options, for the reasons given in `stage_merge`.
         let table_writer = DuckLakeTableWriter::new(Arc::clone(writer), object_store)?
             .with_options(&self.write_options);
+        let mut staged = StagedCompaction::new(self, table_writer, schema_name);
+        if !self.write_options().auto_compact.unwrap_or(true) {
+            return Ok(staged);
+        }
         let column_ids = self.column_ids();
         let top_level_column_ids = self.top_level_column_ids();
         let physical_schema = self.physical_schema();
@@ -2236,7 +2649,7 @@ impl DuckLakeTable {
             })
             .collect();
         if candidates.is_empty() {
-            return Ok(CompactionResult::empty());
+            return Ok(staged);
         }
         let target_file_size = opts.target_file_size.unwrap_or_else(|| {
             self.write_options()
@@ -2261,11 +2674,13 @@ impl DuckLakeTable {
         // a file written inherits its partition identity from the files it replaces.
         let live_partition_spec = self.live_partition_spec()?;
 
-        let mut sources: Vec<CompactionSourceFile> = Vec::new();
-        let mut outputs: Vec<CompactionOutputFile> = Vec::new();
-        let mut files_processed = 0usize;
-        let mut rows_written = 0i64;
-
+        // The sources are retired, not removed: they still serve time travel to snapshots
+        // before the rewrite until those are expired.
+        staged.change = StagedChange::Files {
+            sources: Vec::new(),
+            outputs: Vec::new(),
+            retirement: SourceRetirement::Retire,
+        };
         for bin in bins {
             // Every source of the bin is a leaf of one plan, as in a merge, so
             // it is read a few files at a time however many it packs. The scan
@@ -2273,6 +2688,7 @@ impl DuckLakeTable {
             // executed directly and never reaches the optimizer's repartition
             // rule. Rowid lineage rides out of the scan as a column.
             let mut leaves: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(bin.len());
+            let mut sources = Vec::with_capacity(bin.len());
             for tf in &bin {
                 let (scan, deletes) = self
                     .build_rewrite_scan(state, tf, inlined_deletes.remove(&tf.data_file_id))
@@ -2292,7 +2708,6 @@ impl DuckLakeTable {
                     data_file_id: tf.data_file_id,
                     delete_file_id: tf.delete_file_id,
                 });
-                files_processed += 1;
             }
             let source = UnionExec::try_new(leaves)?;
             // Fresh plan state, as for a merge: the sorted run drained the
@@ -2322,6 +2737,7 @@ impl DuckLakeTable {
 
             // Every row deleted: the sources are retired with no replacement.
             let Some(sorted) = sorted else {
+                staged.add(sources, None);
                 continue;
             };
 
@@ -2339,7 +2755,8 @@ impl DuckLakeTable {
                         bin[0],
                     )
                 });
-            let file = table_writer
+            let file = staged
+                .table_writer
                 .write_compacted_file_stream(
                     schema_name,
                     self.table_name(),
@@ -2351,7 +2768,6 @@ impl DuckLakeTable {
                     subpath.as_deref(),
                 )
                 .await?;
-            rows_written += file.record_count;
             let file = match partition_id {
                 Some(pid) => file.with_partition(pid, partition_value_pairs(&partition_values)),
                 None => file,
@@ -2359,38 +2775,9 @@ impl DuckLakeTable {
             // A rewrite output holds only currently-live rows and begins at
             // the compaction snapshot (begin_snapshot = None); its
             // pre-compaction history is served by the retained sources.
-            outputs.push(CompactionOutputFile {
-                file,
-                partial_max: None,
-                begin_snapshot: None,
-            });
+            staged.add(sources, Some(CompactionOutputFile::of(file)));
         }
-
-        if sources.is_empty() {
-            return Ok(CompactionResult::empty());
-        }
-        // Retire (do not remove) the sources: they still serve time travel to
-        // pre-rewrite snapshots until their snapshots are expired.
-        if let Err(error) = writer.commit_compaction(
-            self.table_id(),
-            self.base_snapshot(),
-            &sources,
-            &outputs,
-            SourceRetirement::Retire,
-        ) {
-            let files = outputs
-                .iter()
-                .map(|output| (output.file.path.as_str(), output.file.path_is_relative));
-            return Err(table_writer
-                .release_refused_files(schema_name, self.table_name(), error, files)
-                .await);
-        }
-        Ok(CompactionResult {
-            files_processed,
-            files_created: outputs.len(),
-            rows_written,
-            inlined_flush_snapshot: None,
-        })
+        Ok(staged)
     }
 }
 

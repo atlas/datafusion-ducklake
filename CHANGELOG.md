@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The standard PostgreSQL layout can merge and rewrite. A merge there needs
+  `MergeOptions::keep_deleted_rows`, which merges files that have lost rows and keeps those rows.
+- `MergeOptions::min_merged_files`; `DuckLakeTable::stage_merge` and `stage_rewrite` write the files
+  of a compaction and leave its commit to the caller.
 - `DuckLakeTable::fold_delete_files` puts the delete files a data file has had into one that dates
   each deletion, so a change feed opens one and not one a commit. Standard PostgreSQL layout only.
 - `LakePool::connect_for_locks`: a pool for tables' locks whose connections have the server drop
@@ -130,6 +134,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   literal that names every field needs `sort: None` or `..Default::default()`.
 - **BREAKING** (behaviour): a merge or delete rewrite of a sorted table fails when its sort fails,
   and writes unsorted rows only when a sort key cannot be evaluated or ordered.
+- A merge or rewrite refused for a conflict removes the files it had written.
 - **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the
   session's memory pool (the runtime's `memory_pool`) as it grows, and give it back as they let
   go: every byte their sort reserves (its threshold, `KeyedMutationOptions::sort_memory_bytes`,

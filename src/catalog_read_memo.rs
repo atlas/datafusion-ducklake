@@ -1086,11 +1086,17 @@ impl MetadataProvider for MemoizedMetadataProvider {
     fn get_delete_file_versions(
         &self,
         table_id: i64,
+        data_files: Option<&[i64]>,
+        after: Option<i64>,
         at_least: usize,
         limit: usize,
     ) -> Result<Vec<DeleteFileVersion>> {
         self.reader()?
-            .get_delete_file_versions(table_id, at_least, limit)
+            .get_delete_file_versions(table_id, data_files, after, at_least, limit)
+    }
+
+    fn get_upkeep_snapshots(&self, snapshots: &[i64]) -> Result<HashSet<i64>> {
+        self.reader()?.get_upkeep_snapshots(snapshots)
     }
 
     fn get_inlined_data_with_row_ids(

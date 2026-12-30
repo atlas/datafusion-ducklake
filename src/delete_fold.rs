@@ -14,7 +14,7 @@ use std::sync::Arc;
 use datafusion::catalog::Session;
 use futures::{StreamExt, TryStreamExt};
 
-use crate::compaction::{CompactionResult, StagedChange, StagedCompaction};
+use crate::compaction::{CompactionResult, DELETIONS_HELD, StagedChange, StagedCompaction};
 use crate::lazy_delete_filter::read_delete_entries;
 use crate::metadata_provider::DeleteFileVersion;
 use crate::metadata_writer::{FoldedDeletes, InlinedFlushDeleteFile};
@@ -94,24 +94,40 @@ impl DuckLakeTable {
             return Ok(staged);
         }
         let at_least = options.min_delete_files.max(2);
-        let versions = self.delete_file_versions(at_least, options.max_delete_files)?;
-        for versions in versions.chunk_by(|one, next| one.data_file_id == next.data_file_id) {
-            if versions.len() < at_least {
-                continue;
-            }
-            match self.fold(state, &staged, versions).await {
-                Ok(Some(fold)) => {
-                    staged.result.files_processed += versions.len();
-                    staged.result.files_created += 1;
-                    staged.result.rows_written += fold.delete.delete.delete_count;
-                    folds.push(fold);
-                },
-                Ok(None) => {},
-                Err(error) => {
-                    staged.change = StagedChange::Deletes(folds);
-                    staged.discard().await;
-                    return Err(error);
-                },
+        let mut after = None;
+        // Until some are folded, so that any number of data files whose delete files must stay
+        // as they are keeps none after them waiting.
+        while folds.is_empty() {
+            let versions =
+                self.delete_file_versions(None, after, at_least, options.max_delete_files)?;
+            let Some(last) = versions.last() else {
+                break;
+            };
+            // What the limit cut of the last data file's is read again behind the others.
+            let whole = versions
+                .iter()
+                .rev()
+                .find(|version| version.data_file_id != last.data_file_id)
+                .filter(|_| versions.len() >= options.max_delete_files);
+            after = Some(whole.unwrap_or(last).data_file_id);
+            for versions in versions.chunk_by(|one, next| one.data_file_id == next.data_file_id) {
+                if versions.len() < at_least {
+                    continue;
+                }
+                match self.fold(state, &staged, versions).await {
+                    Ok(Some(fold)) => {
+                        staged.result.files_processed += versions.len();
+                        staged.result.files_created += 1;
+                        staged.result.rows_written += fold.delete.delete.delete_count;
+                        folds.push(fold);
+                    },
+                    Ok(None) => {},
+                    Err(error) => {
+                        staged.change = StagedChange::Deletes(folds);
+                        staged.discard().await;
+                        return Err(error);
+                    },
+                }
             }
         }
         staged.change = StagedChange::Deletes(folds);
@@ -168,7 +184,7 @@ impl DuckLakeTable {
 
     /// Each position `versions`, one data file's delete files in order, delete, with the
     /// snapshot that deleted it: what a file records for it, or else the first snapshot of
-    /// the first file to name it. By position. `None`, and nothing changed, where they do
+    /// the first file to name it, which is the first one kept that shows it deleted. By position. `None`, and nothing changed, where they do
     /// not follow on from each other, so that no one file can say what they do.
     pub(crate) async fn dated_deletions(
         &self,
@@ -189,21 +205,36 @@ impl DuckLakeTable {
         {
             return left("one is encrypted");
         }
-        if versions
-            .windows(2)
-            .any(|pair| pair[0].end_snapshot != Some(pair[1].begin_snapshot))
-        {
-            return left("they do not follow on from each other");
+        for pair in versions.windows(2) {
+            let (end, next) = (pair[0].end_snapshot, pair[1].begin_snapshot);
+            // Expiring the snapshots a delete file was read at alone removes it, so of those
+            // between two that do not meet none may be kept.
+            let follows = match end {
+                Some(end) if end < next => {
+                    let missing = self.provider().first_snapshots_missing(end, next - 1)?;
+                    missing == Some((end, next - 1))
+                },
+                end => end == Some(next),
+            };
+            if !follows {
+                return left("they do not follow on from each other");
+            }
         }
         let largest = versions.iter().map(|version| version.delete_count).max();
         let largest = usize::try_from(largest.unwrap_or(0)).unwrap_or(0).max(1);
-        let mut read = futures::stream::iter(versions)
-            .map(|version| async move {
+        if largest > DELETIONS_HELD {
+            return left("they delete more rows than one fold holds");
+        }
+        let reads: Vec<_> = versions
+            .iter()
+            .map(|version| async {
                 let (scan, path) = self.delete_file_scan(state, &version.file)?;
                 let store = self.object_store_url();
                 let entries = read_delete_entries(&scan, &state.task_ctx(), store, &path).await?;
                 Ok::<_, DuckLakeError>((version.begin_snapshot, entries))
             })
+            .collect();
+        let mut read = futures::stream::iter(reads)
             .buffered((POSITIONS_READ_AT_ONCE / largest).clamp(1, FILES_READ_AT_ONCE));
         let mut dated: HashMap<i64, i64> = HashMap::new();
         while let Some((begin_snapshot, entries)) = read.try_next().await? {

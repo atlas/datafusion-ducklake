@@ -3681,6 +3681,33 @@ pub struct CompactionOutputFile {
     /// currently-live and whose pre-compaction history is served by the retained
     /// sources.
     pub begin_snapshot: Option<i64>,
+    /// The delete file of a merge that keeps its sources' deleted rows, dating each. Only a
+    /// writer of the standard PostgreSQL layout registers it; the others refuse the commit
+    /// (`refuse_output_deletes`), since without it the deleted rows would come back.
+    pub delete: Option<InlinedFlushDeleteFile>,
+}
+
+impl CompactionOutputFile {
+    /// `file`, whose rows are all live and take its commit's snapshot as their first.
+    pub(crate) fn of(file: DataFileInfo) -> Self {
+        Self {
+            file,
+            partial_max: None,
+            begin_snapshot: None,
+            delete: None,
+        }
+    }
+}
+
+/// Refuse a compaction whose outputs carry delete files, for a writer that registers none.
+pub(crate) fn refuse_output_deletes(outputs: &[CompactionOutputFile]) -> Result<()> {
+    if outputs.iter().any(|output| output.delete.is_some()) {
+        return Err(DuckLakeError::InvalidConfig(
+            "merging files with their deleted rows is not supported on this metadata backend"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// A delete file written by an inlined-data flush
@@ -7013,6 +7040,20 @@ pub trait MetadataWriter: Send + Sync + std::fmt::Debug {
     /// rather than doing the file rewrites and only failing at commit.
     fn supports_update(&self) -> bool {
         false
+    }
+
+    /// Whether a merge through this writer keeps its sources' deleted rows
+    /// ([`MergeOptions::keep_deleted_rows`](crate::MergeOptions::keep_deleted_rows)), and one
+    /// that does not is refused. Default `false`: a merge is as official's.
+    fn keeps_deleted_rows(&self) -> bool {
+        false
+    }
+
+    /// Refuses, as a [`Conflict`](crate::DuckLakeError::Conflict), what the commit of a merge
+    /// of table `table_id` would refuse whatever it merges, asked before anything is written.
+    /// By default there is nothing.
+    fn require_mergeable(&self, _table_id: i64) -> Result<()> {
+        Ok(())
     }
 
     /// Whether [`commit_multi_table`](MetadataWriter::commit_multi_table)

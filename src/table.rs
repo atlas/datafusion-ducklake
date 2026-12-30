@@ -1007,7 +1007,7 @@ struct FileReadConfig {
     /// a file: merged output is written at the current schema, so the dropped
     /// column's data would be lost (and its sources removed). `merge_adjacent_files`
     /// skips any group containing one.
-    drops_current_columns: bool,
+    drops_current_columns: Option<bool>,
     /// Number of rows the file's footer records.
     row_count: i64,
     /// The smallest and largest embedded `rowid` the file's row-group
@@ -1058,9 +1058,10 @@ pub(crate) struct ParquetFileLayout {
     /// column ([`SNAPSHOT_ID_PARQUET_FIELD_ID`]) — i.e. it is a merged partial
     /// file.
     pub(crate) embedded_snapshot_parquet_name: Option<String>,
-    /// True if the file carries a data column that is NOT in the table's current
-    /// schema — a column dropped since the file was written.
-    pub(crate) drops_current_columns: bool,
+    /// Whether the file carries a data column that is NOT in the table's current
+    /// schema — a column dropped since the file was written. `None` for a file
+    /// without field ids, which has nothing to tell it by.
+    pub(crate) drops_current_columns: Option<bool>,
     /// Number of row groups in the file.
     pub(crate) row_group_count: usize,
     /// Number of rows the footer records.
@@ -1623,10 +1624,12 @@ pub(crate) async fn read_parquet_file_layout(
         })
         .map(|column_id| column_id as i32)
         .collect();
-    let drops_current_columns = facts.field_ids.keys().any(|fid| {
-        *fid != ROW_ID_PARQUET_FIELD_ID
-            && *fid != SNAPSHOT_ID_PARQUET_FIELD_ID
-            && !current_column_ids.contains(fid)
+    let drops_current_columns = (!facts.field_ids.is_empty()).then(|| {
+        facts.field_ids.keys().any(|fid| {
+            *fid != ROW_ID_PARQUET_FIELD_ID
+                && *fid != SNAPSHOT_ID_PARQUET_FIELD_ID
+                && !current_column_ids.contains(fid)
+        })
     });
 
     Ok(Arc::new(ParquetFileLayout {
@@ -2326,11 +2329,19 @@ impl DuckLakeTable {
     #[cfg(feature = "write")]
     pub(crate) fn delete_file_versions(
         &self,
+        data_files: Option<&[i64]>,
+        after: Option<i64>,
         at_least: usize,
         limit: usize,
     ) -> crate::Result<Vec<crate::metadata_provider::DeleteFileVersion>> {
         self.provider
-            .get_delete_file_versions(self.table_id, at_least, limit)
+            .get_delete_file_versions(self.table_id, data_files, after, at_least, limit)
+    }
+
+    /// [`MetadataProvider::get_upkeep_snapshots`].
+    #[cfg(feature = "write")]
+    pub(crate) fn upkeep_snapshots(&self, snapshots: &[i64]) -> crate::Result<HashSet<i64>> {
+        self.provider.get_upkeep_snapshots(snapshots)
     }
 
     /// Run `read` against this table with every catalog read it makes seeing
@@ -7187,8 +7198,9 @@ pub(crate) struct MergeSourceFacts {
     /// The file carries a data column that is no longer in the table's current
     /// schema (dropped since it was written). Merged output is written at the
     /// current schema, so merging such a file would lose that column's data —
-    /// and remove the file that still holds it.
-    pub(crate) drops_current_columns: bool,
+    /// and remove the file that still holds it. `None` for a file without field
+    /// ids.
+    pub(crate) drops_current_columns: Option<bool>,
     /// The file physically embeds the per-row `_ducklake_internal_snapshot_id`
     /// column, so its rows' origin snapshots are read from it rather than taken
     /// as the file's single catalog `begin_snapshot`. This is the ONLY thing
@@ -9796,7 +9808,7 @@ mod tests {
             renamed_column_indices: Arc::new(renamed.into_iter().collect()),
             embedded_rowid_parquet_name: None,
             embedded_snapshot_parquet_name: None,
-            drops_current_columns: false,
+            drops_current_columns: Some(false),
             row_count: 0,
             embedded_row_id_bounds: None,
         };

@@ -49,7 +49,7 @@ use sqlx::AssertSqlSafe;
 use sqlx::Row;
 use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions, PgRow, Postgres};
 use sqlx::types::chrono::NaiveDateTime;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Read `selection` of the inlined-data table `table` of `table_id` under
@@ -4684,6 +4684,8 @@ impl MetadataProvider for PostgresMetadataProvider {
     fn get_delete_file_versions(
         &self,
         table_id: i64,
+        data_files: Option<&[i64]>,
+        after: Option<i64>,
         at_least: usize,
         limit: usize,
     ) -> Result<Vec<DeleteFileVersion>> {
@@ -4696,7 +4698,9 @@ impl MetadataProvider for PostgresMetadataProvider {
                         del.delete_count, del.begin_snapshot, del.end_snapshot
                  FROM (
                      SELECT *, COUNT(*) OVER (PARTITION BY data_file_id) AS versions
-                     FROM ducklake_delete_file WHERE table_id = $1
+                     FROM ducklake_delete_file
+                     WHERE table_id = $1 AND ($4::BIGINT[] IS NULL OR data_file_id = ANY($4))
+                       AND ($5::BIGINT IS NULL OR data_file_id > $5)
                  ) AS del
                  JOIN ducklake_data_file AS data
                    ON data.data_file_id = del.data_file_id
@@ -4708,6 +4712,8 @@ impl MetadataProvider for PostgresMetadataProvider {
             .bind(table_id)
             .bind(i64::try_from(at_least).unwrap_or(i64::MAX))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind(data_files)
+            .bind(after)
             .fetch_all(&mut *self.connection().await?)
             .await?;
             rows.into_iter()
@@ -4730,6 +4736,19 @@ impl MetadataProvider for PostgresMetadataProvider {
                     })
                 })
                 .collect()
+        })
+    }
+
+    fn get_upkeep_snapshots(&self, snapshots: &[i64]) -> Result<HashSet<i64>> {
+        block_on(async {
+            let upkeep: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT snapshot_id FROM ducklake_snapshot_changes
+                 WHERE snapshot_id = ANY($1) AND changes_made ~ {UPKEEP_ENTRY}"
+            )))
+            .bind(snapshots)
+            .fetch_all(&mut *self.connection().await?)
+            .await?;
+            Ok(upkeep.into_iter().collect())
         })
     }
 

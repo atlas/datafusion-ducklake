@@ -2446,14 +2446,8 @@ impl DuckLakeTableWriter {
         let files = deletes
             .iter()
             .map(|entry| (entry.delete.path.as_str(), entry.delete.path_is_relative));
-        self.release_files_if(
-            schema_name,
-            table_name,
-            error,
-            files,
-            commit_definitely_rolled_back,
-        )
-        .await
+        self.release_files(schema_name, table_name, error, files)
+            .await
     }
 
     /// Write a positional `(file_path, pos)` delete parquet, upload it, and
@@ -3586,41 +3580,18 @@ impl DuckLakeTableWriter {
         let files = file_infos
             .iter()
             .map(|file| (file.path.as_str(), file.path_is_relative));
-        self.release_files_if(
-            schema_name,
-            table_name,
-            error,
-            files,
-            commit_definitely_rolled_back,
-        )
-        .await
-    }
-
-    /// Remove `files`, written under `schema_name.table_name` for a commit that
-    /// failed with `error`, when a commit guard refused it, and return `error`.
-    /// For the commits outside the [`MetadataWriter`] contract (see
-    /// [`commit_refused`]); `files` are catalog paths with their
-    /// `path_is_relative` flag.
-    pub(crate) async fn release_refused_files<'a>(
-        &self,
-        schema_name: &str,
-        table_name: &str,
-        error: crate::error::DuckLakeError,
-        files: impl IntoIterator<Item = (&'a str, bool)>,
-    ) -> crate::error::DuckLakeError {
-        self.release_files_if(schema_name, table_name, error, files, commit_refused)
+        self.release_files(schema_name, table_name, error, files)
             .await
     }
 
-    async fn release_files_if<'a>(
+    async fn release_files<'a>(
         &self,
         schema_name: &str,
         table_name: &str,
         error: crate::error::DuckLakeError,
         files: impl IntoIterator<Item = (&'a str, bool)>,
-        rolled_back: fn(&crate::error::DuckLakeError) -> bool,
     ) -> crate::error::DuckLakeError {
-        if !rolled_back(&error) {
+        if !commit_definitely_rolled_back(&error) {
             return error;
         }
         let objects = files
@@ -5899,9 +5870,9 @@ async fn release_after_failed_commit(
 
 /// Whether `error` is a commit guard's refusal, which rolled the transaction back
 /// before its `COMMIT` was sent. Unlike [`commit_definitely_rolled_back`], this
-/// holds for the commits outside the [`MetadataWriter`] contract too, which do
-/// not tell a failed `COMMIT` apart from their other errors.
-fn commit_refused(error: &crate::error::DuckLakeError) -> bool {
+/// holds for a compaction's commit too, which does not tell a failed `COMMIT` apart
+/// from its other errors on every backend.
+pub(crate) fn commit_refused(error: &crate::error::DuckLakeError) -> bool {
     #[cfg(feature = "write-postgres")]
     if let crate::error::DuckLakeError::CommitRefused(_) = error {
         return true;

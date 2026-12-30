@@ -39,11 +39,11 @@ use crate::metadata_writer::{
     table_write_changes, tag_change, top_level_column_ids, validate_name,
 };
 use crate::metadata_writer::{
-    FoldedDeletes, InlinedFlushTable, LEGACY_CATALOG_ID_COUNTERS, ReservedTableId,
-    inlined_flush_changes, inlined_inserts, positional_columns, refuse_changed_table_id,
-    reserved_id_taken, validate_inlined_flush,
+    CompactionOutputFile, CompactionSourceFile, FoldedDeletes, InlinedFlushTable,
+    LEGACY_CATALOG_ID_COUNTERS, ReservedTableId, inlined_flush_changes, inlined_inserts,
+    positional_columns, refuse_changed_table_id, reserved_id_taken, validate_inlined_flush,
 };
-use crate::metadata_writer::{created_name, directory_path, table_directory};
+use crate::metadata_writer::{SourceRetirement, created_name, directory_path, table_directory};
 use crate::metadata_writer_postgres::apply_inlined_flush_at_snapshot;
 use crate::metadata_writer_postgres::{
     PostgresCommitGuard, SQL_CREATE_INLINED_DATA_TABLES, apply_inlined_deletes_at_snapshot,
@@ -2023,6 +2023,123 @@ async fn require_head(
     )))
 }
 
+/// Take the data files `sources` and their delete files out of table `table_id` for a
+/// compaction at `snapshot_id`: out of the catalog, their files scheduled for deletion, or
+/// ended there (see [`SourceRetirement`]). A conflict where one is no longer live, or its live
+/// delete file is not the one it was read with. A fixed number of statements, as
+/// [`replace_delete_files`] is.
+/// Refuses a merge of a table an overlay reads or has read. An overlay names its underlay's
+/// rows by the file they are in and their place there ([`crate::overlay`]), so what it hides
+/// would show again in a file of another id, at an earlier snapshot too once it has ended.
+async fn refuse_overlaid(connection: &mut sqlx::PgConnection, table_id: i64) -> Result<()> {
+    let overlaid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM ducklake_overlay WHERE underlay_table_id = $1)",
+    )
+    .bind(table_id)
+    .fetch_one(connection)
+    .await?;
+    match overlaid {
+        true => Err(crate::DuckLakeError::Conflict(format!(
+            "the files of table {table_id} cannot be merged, as an overlay names its rows by them"
+        ))),
+        false => Ok(()),
+    }
+}
+
+async fn retire_sources(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table_id: i64,
+    base_snapshot: i64,
+    snapshot_id: i64,
+    sources: &[CompactionSourceFile],
+    retirement: SourceRetirement,
+) -> Result<()> {
+    let ids: Vec<i64> = sources.iter().map(|source| source.data_file_id).collect();
+    let live: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT data.data_file_id, del.delete_file_id
+         FROM ducklake_data_file AS data
+         LEFT JOIN ducklake_delete_file AS del
+           ON del.data_file_id = data.data_file_id AND del.end_snapshot IS NULL
+         WHERE data.table_id = $1 AND data.data_file_id = ANY($2)
+           AND data.end_snapshot IS NULL",
+    )
+    .bind(table_id)
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let files: Vec<i64> = live.iter().map(|(file, _)| *file).collect();
+    let deletes: Vec<(i64, i64)> = live
+        .iter()
+        .filter_map(|(file, delete)| Some((*file, (*delete)?)))
+        .collect();
+    crate::metadata_writer::check_compaction_sources(
+        table_id,
+        base_snapshot,
+        sources,
+        &files,
+        &deletes,
+    )?;
+    if retirement == SourceRetirement::Retire {
+        for table in ["ducklake_data_file", "ducklake_delete_file"] {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET end_snapshot = $1
+                 WHERE data_file_id = ANY($2) AND end_snapshot IS NULL"
+            )))
+            .bind(snapshot_id)
+            .bind(&ids)
+            .execute(&mut **tx)
+            .await?;
+        }
+        return Ok(());
+    }
+    refuse_overlaid(tx, table_id).await?;
+    for (table, id) in
+        [("ducklake_data_file", "data_file_id"), ("ducklake_delete_file", "delete_file_id")]
+    {
+        schedule_for_deletion(tx, table, id, "data_file_id", &ids).await?;
+    }
+    for table in [
+        "ducklake_delete_file",
+        "ducklake_file_column_stats",
+        "ducklake_file_partition_value",
+        "ducklake_data_file",
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE data_file_id = ANY($1)"
+        )))
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Schedule the files of the rows of `table` whose `by` is one of `ids` for deletion, each
+/// under its row's `id`. Nothing is deleted.
+async fn schedule_for_deletion(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table: &'static str,
+    id: &'static str,
+    by: &'static str,
+    ids: &[i64],
+) -> Result<()> {
+    let resolved = crate::metadata_writer_postgres::FLUSH_RESOLVED_PATH;
+    let relative = crate::metadata_writer_postgres::COMPACTION_REL_FLAG;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO ducklake_files_scheduled_for_deletion
+             (data_file_id, path, path_is_relative, schedule_start)
+         SELECT df.{id}, {resolved}, {relative}, NOW()
+         FROM {table} df
+         JOIN ducklake_table t ON t.table_id = df.table_id AND t.end_snapshot IS NULL
+         JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+         WHERE df.{by} = ANY($1)"
+    )))
+    .bind(ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Put each of `folds` in the place of the delete files it folds, whose files are scheduled
 /// for deletion. A fixed number of statements, since a commit keeps the lake's others
 /// waiting.
@@ -2063,19 +2180,13 @@ async fn replace_delete_files(
         }
         ends.push(end);
     }
-    let resolved = crate::metadata_writer_postgres::FLUSH_RESOLVED_PATH;
-    let relative = crate::metadata_writer_postgres::COMPACTION_REL_FLAG;
-    sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO ducklake_files_scheduled_for_deletion
-             (data_file_id, path, path_is_relative, schedule_start)
-         SELECT df.delete_file_id, {resolved}, {relative}, NOW()
-         FROM ducklake_delete_file df
-         JOIN ducklake_table t ON t.table_id = df.table_id AND t.end_snapshot IS NULL
-         JOIN ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
-         WHERE df.delete_file_id = ANY($1)"
-    )))
-    .bind(&replaced)
-    .execute(&mut **tx)
+    schedule_for_deletion(
+        tx,
+        "ducklake_delete_file",
+        "delete_file_id",
+        "delete_file_id",
+        &replaced,
+    )
     .await?;
     sqlx::query("DELETE FROM ducklake_delete_file WHERE delete_file_id = ANY($1)")
         .bind(&replaced)
@@ -3459,6 +3570,107 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
         })
     }
 
+    fn commit_compaction(
+        &self,
+        table_id: i64,
+        base_snapshot: i64,
+        sources: &[CompactionSourceFile],
+        outputs: &[CompactionOutputFile],
+        retirement: SourceRetirement,
+    ) -> Result<CommitIds> {
+        if sources.is_empty() {
+            return Err(crate::DuckLakeError::InvalidConfig(
+                "commit_compaction requires at least one source file".to_string(),
+            ));
+        }
+        self.block_on(async {
+            let mut tx = self.pool.begin().await?;
+            let (snapshot_id, _) = insert_snapshot(&mut tx).await?;
+            let head = table_head(&mut tx, table_id, snapshot_id).await?;
+            crate::metadata_writer_postgres::check_table_conflicts(
+                &mut tx,
+                table_id,
+                base_snapshot,
+                crate::metadata_writer::TableChanges::compaction(),
+                &crate::metadata_writer::FileChanges::of_compaction(sources),
+            )
+            .await?;
+            retire_sources(
+                &mut tx,
+                table_id,
+                base_snapshot,
+                snapshot_id,
+                sources,
+                retirement,
+            )
+            .await?;
+            for output in outputs {
+                let file = &output.file;
+                let data_file_id: i64 = sqlx::query_scalar(
+                    "INSERT INTO ducklake_data_file
+                         (table_id, path, path_is_relative, file_size_bytes, footer_size,
+                          record_count, row_id_start, begin_snapshot, partial_max)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     RETURNING data_file_id",
+                )
+                .bind(table_id)
+                .bind(&file.path)
+                .bind(file.path_is_relative)
+                .bind(file.file_size_bytes)
+                .bind(file.footer_size)
+                .bind(file.record_count)
+                .bind(crate::metadata_writer::carried_row_id_start(file))
+                .bind(output.begin_snapshot.unwrap_or(snapshot_id))
+                .bind(output.partial_max)
+                .fetch_one(&mut *tx)
+                .await?;
+                crate::metadata_writer_postgres::insert_file_column_stats(
+                    &mut tx,
+                    table_id,
+                    data_file_id,
+                    &file.column_stats,
+                )
+                .await?;
+                insert_partition_metadata(&mut tx, table_id, data_file_id, file).await?;
+                if let Some(delete) = &output.delete {
+                    crate::metadata_writer_postgres::insert_flush_delete_file(
+                        &mut tx,
+                        table_id,
+                        data_file_id,
+                        delete,
+                    )
+                    .await?;
+                }
+            }
+            sqlx::query(AssertSqlSafe(
+                crate::metadata_writer::refresh_table_size_sql(table_id),
+            ))
+            .execute(&mut *tx)
+            .await?;
+            record_snapshot_changes(
+                &mut tx,
+                snapshot_id,
+                &crate::metadata_writer::compaction_change(retirement, table_id),
+                &SnapshotCommitMetadata::default(),
+            )
+            .await?;
+            require_head(&mut tx, table_id, snapshot_id, head).await?;
+            let schema_id: i64 = sqlx::query_scalar(
+                "SELECT schema_id FROM ducklake_table
+                 WHERE table_id = $1 AND end_snapshot IS NULL",
+            )
+            .bind(table_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            self.commit_networked(tx).await?;
+            Ok(CommitIds {
+                snapshot_id,
+                schema_id,
+                table_id,
+            })
+        })
+    }
+
     fn commit_folded_deletes(
         &self,
         table_id: i64,
@@ -3481,10 +3693,7 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
             record_snapshot_changes(
                 &mut tx,
                 snapshot_id,
-                &crate::metadata_writer::compaction_change(
-                    crate::metadata_writer::SourceRetirement::Remove,
-                    table_id,
-                ),
+                &crate::metadata_writer::compaction_change(SourceRetirement::Remove, table_id),
                 &SnapshotCommitMetadata::default(),
             )
             .await?;
@@ -3619,6 +3828,16 @@ impl MetadataWriter for PostgresSingleCatalogMetadataWriter {
     /// its new rows, in one snapshot.
     fn supports_update(&self) -> bool {
         true
+    }
+
+    /// A merged source leaves the catalog, and with it what an earlier snapshot shows of the
+    /// rows deleted from it.
+    fn keeps_deleted_rows(&self) -> bool {
+        true
+    }
+
+    fn require_mergeable(&self, table_id: i64) -> Result<()> {
+        self.block_on(async { refuse_overlaid(&mut *self.pool.acquire().await?, table_id).await })
     }
 
     /// `commit_multi_table` commits the row mutations `UPDATE` and `DELETE`

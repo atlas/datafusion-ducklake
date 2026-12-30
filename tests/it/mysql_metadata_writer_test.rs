@@ -793,6 +793,7 @@ async fn mysql_writer_completion_matches_sqlite_contracts() {
                 file: DataFileInfo::new("merged.parquet", 45, 5),
                 begin_snapshot: Some(compact_first_commit.snapshot_id),
                 partial_max: Some(compact_second_commit.snapshot_id),
+                delete: None,
             }],
             SourceRetirement::Remove,
         )
@@ -1269,6 +1270,7 @@ async fn mysql_unified_file_id_allocation_survives_mixed_paths() {
                 file: DataFileInfo::new("merged.parquet", 40, 4),
                 begin_snapshot: None,
                 partial_max: None,
+                delete: None,
             }],
             SourceRetirement::Retire,
         )
@@ -1714,6 +1716,7 @@ async fn mysql_compaction_stores_a_preserved_row_id_start() {
                 file: DataFileInfo::new("ab.parquet", 50, 5).with_source_row_id_start(Some(0)),
                 begin_snapshot: None,
                 partial_max: None,
+                delete: None,
             }],
             SourceRetirement::Remove,
         )
@@ -1731,6 +1734,7 @@ async fn mysql_compaction_stores_a_preserved_row_id_start() {
                 file: DataFileInfo::new("c2.parquet", 40, 4),
                 begin_snapshot: None,
                 partial_max: None,
+                delete: None,
             }],
             SourceRetirement::Remove,
         )

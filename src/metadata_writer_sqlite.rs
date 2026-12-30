@@ -8037,6 +8037,7 @@ impl MetadataWriter for SqliteMetadataWriter {
         retirement: crate::metadata_writer::SourceRetirement,
     ) -> Result<CommitIds> {
         use crate::metadata_writer::SourceRetirement;
+        crate::metadata_writer::refuse_output_deletes(outputs)?;
         if sources.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
                 "commit_compaction requires at least one source file".to_string(),

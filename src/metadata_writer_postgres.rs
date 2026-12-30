@@ -4928,7 +4928,7 @@ pub(crate) async fn apply_inlined_flush_at_snapshot(
 }
 
 /// Register a delete file an inlined flush wrote for `data_file_id`.
-async fn insert_flush_delete_file(
+pub(crate) async fn insert_flush_delete_file(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table_id: i64,
     data_file_id: i64,
@@ -9086,6 +9086,7 @@ impl MetadataWriter for PostgresMetadataWriter {
         retirement: crate::metadata_writer::SourceRetirement,
     ) -> Result<CommitIds> {
         use crate::metadata_writer::SourceRetirement;
+        crate::metadata_writer::refuse_output_deletes(outputs)?;
         if sources.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
                 "commit_compaction requires at least one source file".to_string(),

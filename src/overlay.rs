@@ -36,7 +36,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::union::UnionExec;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// An overlay delete file: the delete file an overlay reads for one underlay
@@ -493,11 +493,17 @@ impl MetadataProvider for OverlayBaseProvider {
     fn get_delete_file_versions(
         &self,
         table_id: i64,
+        data_files: Option<&[i64]>,
+        after: Option<i64>,
         at_least: usize,
         limit: usize,
     ) -> Result<Vec<DeleteFileVersion>> {
         self.inner
-            .get_delete_file_versions(table_id, at_least, limit)
+            .get_delete_file_versions(table_id, data_files, after, at_least, limit)
+    }
+
+    fn get_upkeep_snapshots(&self, snapshots: &[i64]) -> Result<HashSet<i64>> {
+        self.inner.get_upkeep_snapshots(snapshots)
     }
 
     fn get_inlined_data_for_flush(

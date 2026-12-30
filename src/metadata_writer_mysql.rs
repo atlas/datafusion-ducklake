@@ -5957,6 +5957,7 @@ impl MetadataWriter for MySqlMetadataWriter {
         outputs: &[CompactionOutputFile],
         retirement: SourceRetirement,
     ) -> Result<CommitIds> {
+        crate::metadata_writer::refuse_output_deletes(outputs)?;
         if sources.is_empty() {
             return Err(crate::DuckLakeError::InvalidConfig(
                 "commit_compaction requires at least one source file".to_string(),

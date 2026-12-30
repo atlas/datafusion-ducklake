@@ -1458,7 +1458,12 @@ fn streams_pages(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// deleted inline, each selection past one page of 4 rows; the changes feed
 /// last.
 async fn feeds_over_inlined_rows(lake: &Lake) -> Vec<String> {
-    let created = inlined_lake(lake, 6, 3).await;
+    feeds_over(lake, 6, 3).await
+}
+
+/// [`feeds_over_inlined_rows`], of `batches` inserts of `rows_per` rows each.
+async fn feeds_over(lake: &Lake, batches: i64, rows_per: i64) -> Vec<String> {
+    let created = inlined_lake(lake, batches, rows_per).await;
     lake.sql("DELETE FROM lake.main.t WHERE id % 4 <> 0").await;
     let head = lake.head();
     ["ducklake_table_insertions", "ducklake_table_deletions", "ducklake_table_changes"]
@@ -1702,7 +1707,9 @@ async fn an_exhausted_pool_reads_every_page_at_planning_postgres() {
 /// pages node the plan had yet to execute holds its handle until the plan
 /// drops), and when the last page is read, with the plan still alive.
 async fn a_feed_gives_its_pinned_connection_back(lake: &Lake) {
-    let sqls = feeds_over_inlined_rows(lake).await;
+    // The plan reads pages before they are asked for, as many as its buffers hold: a few for
+    // each of its partitions. These are ten times that, so some are left after the first.
+    let sqls = feeds_over(lake, 40, 9).await;
     let sql = sqls.last().unwrap();
     lake.pool.settles_at(0, "before planning").await;
 

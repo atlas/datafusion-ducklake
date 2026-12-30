@@ -32,7 +32,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result as DataFusionResult, ScalarValue};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetFileReaderFactory,
+};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::DataFusionError;
@@ -60,10 +62,11 @@ use crate::metadata_provider::{
 use crate::path_resolver::resolve_path;
 use crate::row_id::{SNAPSHOT_ID_PARQUET_FIELD_ID, positional_table_schema_reserving};
 use crate::rowid_lookup::{position_runs, runs_selection, runs_selector_count};
+use crate::small_files::{FooterOf, fetch_footers, reader_factory_over};
 use crate::table::{
-    ParquetFileLayout, apply_name_mapping_to_layout, cached_parquet_reader_factory,
-    delete_file_schema, metadata_size_hint, read_parquet_file_layout, read_parquet_footer_facts,
-    session_parquet_source, validated_file_size, validated_record_count,
+    ParquetFileLayout, apply_name_mapping_to_layout, delete_file_schema, metadata_size_hint,
+    read_parquet_file_layout, read_parquet_footer_facts, session_parquet_source,
+    validated_file_size, validated_record_count,
 };
 use crate::table_changes::{
     InlinedChanges, InlinedFileDeletes, InlinedFileDeletesOfFile, check_column_count,
@@ -395,8 +398,37 @@ impl FeedFiles<'_> {
             start += len;
         }
         earlier.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut inlined_data_files: Vec<FooterOf> = Vec::new();
+        let mut last = None;
+        for change in &inlined_file_deletes {
+            if last.replace(change.data_file_id) != Some(change.data_file_id) {
+                inlined_data_files.push((
+                    self.resolve(&change.data_file_path, change.data_file_path_is_relative)?,
+                    Some(change.data_file_size_bytes),
+                    change.data_file_footer_size,
+                ));
+            }
+        }
         let mut inlined =
             InlinedFileDeletes::group(self.table_path, inlined_file_deletes, retired, charge)?;
+        // Each footer the sources are put together from, read below one by one.
+        let mut footers = Vec::with_capacity(delete_files.len() * 2 + inlined_data_files.len());
+        for dfc in delete_files {
+            if let Some(path) = &dfc.current_delete_path {
+                footers.push((
+                    self.resolve(path, dfc.current_delete_path_is_relative.unwrap_or(true))?,
+                    dfc.current_delete_file_size_bytes,
+                    dfc.current_delete_footer_size,
+                ));
+            }
+            footers.push((
+                self.resolve(&dfc.data_file_path, dfc.data_file_path_is_relative)?,
+                Some(dfc.data_file_size_bytes),
+                dfc.data_file_footer_size,
+            ));
+        }
+        footers.extend(inlined_data_files);
+        fetch_footers(state, self.object_store_url, footers).await?;
         let mut sources = Vec::with_capacity(delete_files.len());
         for dfc in delete_files {
             // Validate record_count before use — a negative value from corrupt
@@ -528,6 +560,29 @@ impl FeedFiles<'_> {
         Ok(sources)
     }
 
+    /// The data file a delete's rows are read from.
+    fn data_file(&self, source: &DeletionSource) -> DataFusionResult<PartitionedFile> {
+        let file = PartitionedFile::new(
+            &source.data_path,
+            validated_file_size(source.data_size_bytes, &source.data_path)?,
+        );
+        Ok(match metadata_size_hint(Some(source.data_footer_size)) {
+            Some(hint) => file.with_metadata_size_hint(hint),
+            None => file,
+        })
+    }
+
+    fn delete_file(&self, file: &DeleteFileRef) -> DataFusionResult<PartitionedFile> {
+        let partitioned = PartitionedFile::new(
+            &file.path,
+            validated_file_size(file.size_bytes, &file.path)?,
+        );
+        Ok(match metadata_size_hint(Some(file.footer_size)) {
+            Some(hint) => partitioned.with_metadata_size_hint(hint),
+            None => partitioned,
+        })
+    }
+
     /// Positional scan of a delete's source data file, projected to the table
     /// columns at `table_indices` (presented under their catalog names), then
     /// a row-count probe when nothing else is read, the embedded rowid column
@@ -541,19 +596,12 @@ impl FeedFiles<'_> {
     fn data_file_scan(
         &self,
         state: &dyn Session,
+        reader_factory: &Arc<dyn ParquetFileReaderFactory>,
         source: &DeletionSource,
         table_indices: &[usize],
         embedded_name: &Option<String>,
     ) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Option<usize>, usize)> {
         let layout = &source.layout;
-        let reader_factory = cached_parquet_reader_factory(state, self.object_store_url)?;
-        let mut pf = PartitionedFile::new(
-            &source.data_path,
-            validated_file_size(source.data_size_bytes, &source.data_path)?,
-        );
-        if let Some(hint) = metadata_size_hint(Some(source.data_footer_size)) {
-            pf = pf.with_metadata_size_hint(hint);
-        }
         let table_len = layout.read_schema.fields().len();
         let read_schema = match embedded_name {
             Some(name) => {
@@ -587,11 +635,11 @@ impl FeedFiles<'_> {
             self.object_store_url.clone(),
             Arc::new(
                 session_parquet_source(state, scan_schema)
-                    .with_parquet_file_reader_factory(reader_factory),
+                    .with_parquet_file_reader_factory(Arc::clone(reader_factory)),
             ),
         )
         .with_expr_adapter(Some(Arc::new(DuckLakeDefaultExprAdapterFactory)))
-        .with_file_group(FileGroup::new(vec![pf]))
+        .with_file_group(FileGroup::new(vec![self.data_file(source)?]))
         .with_projection_indices(Some(projection))?;
         let scan = DataSourceExec::from_data_source(builder.build());
         let table_fields: Vec<FieldRef> = table_indices
@@ -620,16 +668,9 @@ impl FeedFiles<'_> {
     fn delete_file_scan(
         &self,
         state: &dyn Session,
+        reader_factory: &Arc<dyn ParquetFileReaderFactory>,
         file: &DeleteFileRef,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let reader_factory = cached_parquet_reader_factory(state, self.object_store_url)?;
-        let mut pf = PartitionedFile::new(
-            &file.path,
-            validated_file_size(file.size_bytes, &file.path)?,
-        );
-        if let Some(hint) = metadata_size_hint(Some(file.footer_size)) {
-            pf = pf.with_metadata_size_hint(hint);
-        }
         let schema = match &file.snapshot_name {
             Some(name) => {
                 let mut fields: Vec<Field> = delete_file_schema()
@@ -646,11 +687,11 @@ impl FeedFiles<'_> {
             self.object_store_url.clone(),
             Arc::new(
                 session_parquet_source(state, schema)
-                    .with_parquet_file_reader_factory(reader_factory),
+                    .with_parquet_file_reader_factory(Arc::clone(reader_factory)),
             ),
         )
         .with_expr_adapter(Some(Arc::new(DuckLakeDefaultExprAdapterFactory)))
-        .with_file_group(FileGroup::new(vec![pf]));
+        .with_file_group(FileGroup::new(vec![self.delete_file(file)?]));
         Ok(DataSourceExec::from_data_source(builder.build()))
     }
 }
@@ -1067,6 +1108,20 @@ impl DeletedRowsExec {
         resolve_rowid: bool,
         charge: &PlanCharge,
     ) -> DataFusionResult<Self> {
+        // The files in the order a source's are read: its delete files, then the
+        // data file, unless the source is known to delete none of its rows.
+        let mut read = Vec::with_capacity(sources.len() * 2);
+        for source in sources.iter() {
+            for file in source.current.iter().chain(&source.previous) {
+                read.push(files.delete_file(file)?);
+            }
+            if source.current.is_some() || source.full_file || !source.inlined_positions.is_empty()
+            {
+                read.push(files.data_file(source)?);
+            }
+        }
+        let reader_factory =
+            &reader_factory_over(state, files.object_store_url, &read, None, false)?;
         let mut scans = Vec::with_capacity(sources.len());
         for (index, source) in sources.iter().enumerate() {
             // The source file's embedded rowid column (present on UPDATE /
@@ -1079,17 +1134,22 @@ impl DeletedRowsExec {
             } else {
                 None
             };
-            let (data_scan, embedded_col_idx, pos_col_idx) =
-                files.data_file_scan(state, source, table_indices, &embedded_name)?;
+            let (data_scan, embedded_col_idx, pos_col_idx) = files.data_file_scan(
+                state,
+                reader_factory,
+                source,
+                table_indices,
+                &embedded_name,
+            )?;
             let current_scan = source
                 .current
                 .as_ref()
-                .map(|file| files.delete_file_scan(state, file))
+                .map(|file| files.delete_file_scan(state, reader_factory, file))
                 .transpose()?;
             let previous_scan = source
                 .previous
                 .as_ref()
-                .map(|file| files.delete_file_scan(state, file))
+                .map(|file| files.delete_file_scan(state, reader_factory, file))
                 .transpose()?;
             scans.push(DeletionScan {
                 source: index,

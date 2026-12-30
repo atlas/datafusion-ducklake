@@ -36,6 +36,7 @@ use crate::row_id::{
     unique_row_pos_name,
 };
 use crate::row_lineage::{LineageColumns, RowLineageExec};
+use crate::small_files::reader_factory_over;
 use crate::snapshot_consistency::SnapshotRebind;
 use crate::snapshot_filter::SnapshotFilterExec;
 use crate::stats_filter::{self, StatsFilter};
@@ -1092,7 +1093,7 @@ pub(crate) fn metadata_size_hint(footer_size: Option<i64>) -> Option<usize> {
 /// `last_modified` match (the cache itself keys only by location), so any
 /// other `last_modified` would silently miss the entry the scan populates,
 /// and vice versa.
-fn epoch_object_meta(location: ObjectPath, size: u64) -> ObjectMeta {
+pub(crate) fn epoch_object_meta(location: ObjectPath, size: u64) -> ObjectMeta {
     ObjectMeta {
         location,
         last_modified: DateTime::<Utc>::from_timestamp_nanos(0),
@@ -3096,6 +3097,22 @@ impl DuckLakeTable {
                 .with_parquet_file_reader_factory(reader_factory));
         }
         Ok(session_parquet_source(state, schema).with_parquet_file_reader_factory(reader_factory))
+    }
+
+    /// [`Self::create_parquet_source`] for a scan of `files`, in that order,
+    /// which reads the small ones ahead (see [`crate::small_files`]).
+    fn parquet_source_over(
+        &self,
+        state: &dyn Session,
+        schema: impl Into<TableSchema>,
+        files: &[PartitionedFile],
+        limit: Option<usize>,
+    ) -> DataFusionResult<ParquetSource> {
+        let url = self.object_store_url.as_ref();
+        let reader_factory = reader_factory_over(state, url, files, limit, true)?;
+        Ok(self
+            .create_parquet_source(state, schema)?
+            .with_parquet_file_reader_factory(reader_factory))
     }
 
     fn scan_config_builder(&self, source: Arc<dyn FileSource>) -> FileScanConfigBuilder {
@@ -5158,6 +5175,8 @@ impl DuckLakeTable {
             resolved_by_field_id,
         } in groups
         {
+            let source =
+                self.parquet_source_over(state, read_schema.clone(), &partitioned_files, limit)?;
             let (file_group, summary) = self.roll_up_scan_statistics(
                 state,
                 FileGroup::new(partitioned_files),
@@ -5165,9 +5184,7 @@ impl DuckLakeTable {
                 &group_summary,
             );
             let mut builder = self
-                .scan_config_builder(Arc::new(
-                    self.create_parquet_source(state, read_schema.clone())?,
-                ))
+                .scan_config_builder(Arc::new(source))
                 .with_limit(limit)
                 .with_file_group(file_group);
             if let Some(summary) = summary {
@@ -5595,6 +5612,7 @@ impl DuckLakeTable {
         inlined_deletes: &HashMap<i64, HashSet<i64>>,
         file_statistics: &HashMap<i64, Arc<Statistics>>,
         projection: Option<&[usize]>,
+        limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         const FIELD_ID_GROUP_KEY: &str = "\u{0}field-id";
         let mut groups: Vec<(SchemaMapping, Vec<&DuckLakeTableFile>, bool)> = Vec::new();
@@ -5713,9 +5731,12 @@ impl DuckLakeTable {
             let mut scan_projection = physical_projection.clone();
             scan_projection.extend([file_id_index, pos_index]);
             let mut builder = self
-                .scan_config_builder(Arc::new(
-                    self.create_parquet_source(state, table_schema.clone())?,
-                ))
+                .scan_config_builder(Arc::new(self.parquet_source_over(
+                    state,
+                    table_schema.clone(),
+                    &partitioned_files,
+                    limit,
+                )?))
                 .with_file_group(FileGroup::new(partitioned_files))
                 .with_projection_indices(Some(scan_projection))?;
             if resolved_by_field_id {
@@ -6028,9 +6049,12 @@ impl DuckLakeTable {
                 pos_index,
             ]);
             let mut builder = self
-                .scan_config_builder(Arc::new(
-                    self.create_parquet_source(state, table_schema.clone())?,
-                ))
+                .scan_config_builder(Arc::new(self.parquet_source_over(
+                    state,
+                    table_schema.clone(),
+                    &partitioned_files,
+                    limit,
+                )?))
                 .with_file_group(FileGroup::new(partitioned_files))
                 .with_projection_indices(Some(scan_projection))?;
             if deletes.is_empty() {
@@ -6123,6 +6147,7 @@ impl DuckLakeTable {
     /// `inlined_deletes` carries each file's deletions, its delete file's
     /// included (see [`Self::absorb_partial_delete_files`]); a file still
     /// carrying a delete file fails the plan rather than go unapplied.
+    #[allow(clippy::too_many_arguments)]
     fn build_exec_for_partial_files(
         &self,
         state: &dyn Session,
@@ -6131,6 +6156,7 @@ impl DuckLakeTable {
         file_statistics: &HashMap<i64, Arc<Statistics>>,
         user_proj: &[usize],
         rowid_idx: Option<usize>,
+        limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         if let Some(table_file) = files.iter().find(|file| file.delete_file.is_some()) {
             return Err(DataFusionError::Internal(format!(
@@ -6218,9 +6244,12 @@ impl DuckLakeTable {
             read_len + 5,
         ]);
         let builder = self
-            .scan_config_builder(Arc::new(
-                self.create_parquet_source(state, table_schema.clone())?,
-            ))
+            .scan_config_builder(Arc::new(self.parquet_source_over(
+                state,
+                table_schema.clone(),
+                &partitioned_files,
+                limit,
+            )?))
             .with_file_group(FileGroup::new(partitioned_files))
             .with_projection_indices(Some(scan_projection))?
             .with_expr_adapter(Some(Arc::new(
@@ -7818,6 +7847,7 @@ impl TableProvider for DuckLakeTable {
                         file_statistics,
                         &user_proj,
                         Some(rowid_idx),
+                        limit,
                     )?);
                 }
                 for table_file in mapped {
@@ -7861,6 +7891,7 @@ impl TableProvider for DuckLakeTable {
                     &inlined_deletes,
                     file_statistics,
                     projection,
+                    limit,
                 )?);
             }
             let (needs_filter, partial_deletes) = self
@@ -7880,6 +7911,7 @@ impl TableProvider for DuckLakeTable {
                     file_statistics,
                     &user_proj,
                     None,
+                    limit,
                 )?);
             }
             for table_file in mapped {

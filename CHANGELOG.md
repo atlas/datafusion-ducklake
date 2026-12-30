@@ -127,6 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   literal that names every field needs `sort: None` or `..Default::default()`.
 - **BREAKING** (behaviour): a merge or delete rewrite of a sorted table fails when its sort fails,
   and writes unsorted rows only when a sort key cannot be evaluated or ordered.
+- A change feed's window no longer reads the delete files replaced before it, so its cost follows the
+  window and not how often the table was deleted from.
 - Filtered file listings on PostgreSQL take a tenth of the time; a file whose stored bound is longer
   than 255 bytes is always read.
 - **BREAKING** (behaviour): keyed mutations take what they hold outside their batches from the

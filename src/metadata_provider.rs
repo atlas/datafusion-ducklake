@@ -292,6 +292,7 @@ current_delete AS (
     CROSS JOIN params p
     WHERE df.table_id = p.table_identifier
       AND df.begin_snapshot <= p.finish_snapshot
+      AND (df.end_snapshot IS NULL OR df.end_snapshot > p.start_snapshot)
 ),
 
 all_deletes AS (

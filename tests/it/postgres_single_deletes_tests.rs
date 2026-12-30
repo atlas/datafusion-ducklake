@@ -17,6 +17,7 @@ use testcontainers_modules::postgres::Postgres;
 
 use datafusion::catalog::CatalogProvider;
 use datafusion::common::DFSchema;
+use datafusion_ducklake::metadata_provider::MetadataProvider;
 use datafusion_ducklake::metadata_writer::{
     DeleteFileEntry, DeleteFileInfo, MetadataWriter, WriteMode,
 };
@@ -956,6 +957,69 @@ async fn duckdb_reads_our_deletes_and_updates() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(read, [(2, "B".into()), (3, "c".into()), (4, "d".into())]);
+}
+
+/// A window of a table's changes lists the delete files in use in it, and not each one the
+/// table has had, which a writer that hands over a new one for every save leaves many of.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_window_of_changes_reads_only_the_delete_files_in_use_in_it() {
+    let (pool, _container) = database().await.unwrap();
+    let data = TempDir::new().unwrap();
+    seed(&pool, &data).await;
+    let id: i64 = sqlx::query_scalar("SELECT table_id FROM lake.ducklake_table")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let files =
+        DuckLakeTableWriter::new(writer(&pool, &data).await, Arc::new(LocalFileSystem::new()))
+            .unwrap();
+    for gone in 1..=3_i64 {
+        let provider = table(&pool).await;
+        let file = provider
+            .downcast_ref::<DuckLakeTable>()
+            .unwrap()
+            .files()
+            .unwrap()
+            .remove(0);
+        let positions: Vec<i64> = (0..gone).collect();
+        let path = format!("{}/main/t/{}", data.path().display(), file.file.path);
+        let delete = files
+            .write_delete_file("main", "t", &path, &positions)
+            .await
+            .unwrap();
+        let entry = DeleteFileEntry {
+            data_file_id: file.data_file_id,
+            expected_prev_delete_file: file.delete_file_id,
+            delete,
+        };
+        let (writer, base) = (writer(&pool, &data).await, head(&pool).await);
+        tokio::task::spawn_blocking(move || {
+            writer.commit_positional_deletes(id, "main", "t", base, &[entry])
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    assert_eq!(delete_files(&pool).await.len(), 3);
+    let last = head(&pool).await;
+    for (from, listed) in [(last, 1), (last - 1, 2), (last - 2, 3)] {
+        let files = provider(&pool)
+            .get_delete_files_added_between_snapshots(id, from, last)
+            .unwrap();
+        assert_eq!(files.len(), listed, "from {from} to {last}");
+        let ctx = session(&pool, &data).await;
+        let sql = format!(
+            "SELECT id, name FROM ducklake_table_deletions('main.t', {from}, {last}) ORDER BY id"
+        );
+        let deleted: Vec<_> = rows(&ctx, &sql)
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let expected: Vec<i64> = (4 - listed as i64..=3).collect();
+        assert_eq!(deleted, expected, "from {from} to {last}");
+    }
 }
 
 /// Deleting and updating rows writes delete files, which are changes of the table,

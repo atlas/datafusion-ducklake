@@ -2889,12 +2889,14 @@ impl MetadataProvider for MySqlMetadataProvider {
             // MySQL equivalent of DuckDB's SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS
             // Uses LATERAL (supported in MySQL 8.0.14+) for previous delete file lookup
             //
-            // `current_delete` takes every delete file that begins by the
-            // window's end, as official does: one that records each row's
+            // `current_delete` takes every delete file in use in the window that
+            // begins by its end: one that records each row's
             // deleting snapshot (a flush's, dated at the earliest of them) can
             // hold in-window deletions though it begins before the window. The
             // feed windows its rows per row; a delete file without that column
             // adds nothing before its own begin_snapshot.
+            // One replaced before the window holds nothing deleted in it, so a
+            // window of a table deleted from in many commits reads only its own.
             let rows = sqlx::query(
                 r#"
 WITH current_delete AS (
@@ -2909,6 +2911,7 @@ WITH current_delete AS (
     FROM ducklake_delete_file ddf
     WHERE ddf.table_id = ?
       AND ddf.begin_snapshot <= ?
+      AND (ddf.end_snapshot IS NULL OR ddf.end_snapshot > ?)
 ),
 
 data_files AS (
@@ -2992,10 +2995,11 @@ WHERE data.table_id = ?
   AND data.end_snapshot <= ?
 "#,
             )
-            // Part 1 bindings: table_id (current_delete), end, table_id
+            // Part 1 bindings: table_id (current_delete), end, start, table_id
             // (data_files), table_id (prev lateral)
             .bind(table_id)
             .bind(end_snapshot)
+            .bind(start_snapshot)
             .bind(table_id)
             .bind(table_id)
             // Part 2 bindings: table_id (prev lateral), table_id (data), start_snapshot, end_snapshot

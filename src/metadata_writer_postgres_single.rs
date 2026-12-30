@@ -305,18 +305,30 @@ const SQL_CREATE_TABLES: &[&str] = &[
 ];
 
 /// Indexes of the catalog tables that record many rows of one table, read by
-/// table: a table's changes (`MetadataProvider::list_table_changes`,
-/// `get_table_head`) are read from each, and without these every read scans the
-/// whole lake's files. Each holds both snapshots, so a read of a table's changes
-/// needs no row of the table itself. `ducklake_table` is read by its key. Part
-/// of the layout from layout version 5, created after the tables they index.
-const SQL_CREATE_TABLE_CHANGE_INDEXES: [&str; 3] = [
+/// table: a table's changes (`MetadataProvider::list_table_changes`) are read
+/// from those of `_changes`, and the latest of them (`get_table_head`) from an
+/// end of each, and without these every read scans the whole lake's files. Those
+/// of `_changes` hold both snapshots, so a read of a table's changes needs no row
+/// of the table itself, and the others only the rows that have what they are by.
+/// `ducklake_table` is read by its key. Those of `_changes` are part of the
+/// layout from layout version 5 and the others from 7, created after the tables
+/// they index, and the data files' before the delete files', the order commits
+/// write them in.
+const SQL_CREATE_TABLE_CHANGE_INDEXES: [&str; 7] = [
     "CREATE INDEX IF NOT EXISTS idx_ducklake_column_changes
         ON ducklake_column (table_id, begin_snapshot, end_snapshot)",
     "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_changes
         ON ducklake_data_file (table_id, begin_snapshot, end_snapshot)",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_ended
+        ON ducklake_data_file (table_id, end_snapshot) WHERE end_snapshot IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_data_file_dated
+        ON ducklake_data_file (table_id, partial_max) WHERE partial_max IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_changes
         ON ducklake_delete_file (table_id, begin_snapshot, end_snapshot)",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_ended
+        ON ducklake_delete_file (table_id, end_snapshot) WHERE end_snapshot IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_ducklake_delete_file_dated
+        ON ducklake_delete_file (table_id, partial_max) WHERE partial_max IS NOT NULL",
 ];
 
 /// Every commit that deletes from or compacts a data file, and every flush of
@@ -1279,6 +1291,13 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
         if recorded.is_some_and(|version| version >= SINGLE_CATALOG.current) {
             return Ok(());
         }
+        // Building an index waits for the writers of its table, who would wait here for the
+        // table before it. Every commit of this writer begins by taking its snapshot's id from
+        // a row of this table, so none is under way past this lock and the next wait at it,
+        // holding nothing.
+        sqlx::query("LOCK TABLE ducklake_metadata IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
     }
     create_missing_tables(&mut tx).await?;
     let function: bool =
@@ -1297,9 +1316,6 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
                 .await?;
         }
     }
-    create_missing(&mut tx, &SQL_CREATE_TABLE_CHANGE_INDEXES).await?;
-    // After its table, which the loop above creates.
-    create_missing(&mut tx, &[SQL_CREATE_DELETE_FILE_INDEX]).await?;
     // A catalog created elsewhere may have `changes_made` NOT NULL, but the
     // row is seeded NULL and filled in at commit.
     let changes_not_null: bool = sqlx::query_scalar(
@@ -1317,6 +1333,9 @@ async fn upgrade_and_stamp(pool: &LakePool, create: Option<DuckLakeFormat>) -> R
         .await?;
     }
     add_official_columns(&mut tx).await?;
+    // Two of these are of a column the step before may have added.
+    create_missing(&mut tx, &SQL_CREATE_TABLE_CHANGE_INDEXES).await?;
+    create_missing(&mut tx, &[SQL_CREATE_DELETE_FILE_INDEX]).await?;
     for (key, max_sql) in COUNTERS {
         seed_counter(&mut tx, key, max_sql).await?;
     }

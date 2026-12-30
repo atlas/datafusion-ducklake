@@ -19,7 +19,7 @@ use datafusion::prelude::*;
 use datafusion_ducklake::{
     CompactionResult, DuckLakeCatalog, DuckLakeTable, DuckLakeTableWriter, MergeOptions,
     MetadataProvider, MetadataWriter, MulticatalogManager, MulticatalogProvider, NullOrder,
-    PostgresMetadataWriter, RewriteOptions, SortDirection, SortField,
+    PostgresMetadataProvider, PostgresMetadataWriter, RewriteOptions, SortDirection, SortField,
 };
 use object_store::local::LocalFileSystem;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -1189,4 +1189,115 @@ async fn a_compaction_commits_statements_do_not_grow_with_its_sources() {
             "{scheduled:?}"
         );
     }
+}
+
+/// The head of `public.t`, the only table of the store.
+async fn head(pool: &PgPool, at: i64) -> i64 {
+    let table = sqlx::query_scalar("SELECT table_id FROM ducklake_table")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    PostgresMetadataProvider::from_pool(pool.clone())
+        .get_table_head(table, at)
+        .unwrap()
+        .unwrap()
+}
+
+async fn newest(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT MAX(snapshot_id) FROM ducklake_snapshot")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Merging a table's files and rewriting one leave its head where it was, at the newest
+/// snapshot and at every one before, and the next change of a row moves it on.
+#[tokio::test(flavor = "multi_thread")]
+async fn upkeep_leaves_a_tables_head_where_it_was() {
+    let (pool, _pg) = spin_up_postgres().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let cat = MulticatalogManager::new(pool.clone())
+        .create_catalog("lake")
+        .await
+        .unwrap();
+    let store: ObjStore = Arc::new(LocalFileSystem::new());
+    let appended = async |ids: Vec<i32>| {
+        let writer = writer_for(&pool, cat, &data).await;
+        let writer = DuckLakeTableWriter::new(writer, Arc::clone(&store)).unwrap();
+        let vals = ids.clone();
+        writer
+            .append_table("public", "t", &[batch(ids, vals)])
+            .await
+            .unwrap();
+    };
+    let ran = async |sql: &str| {
+        let provider = MulticatalogProvider::with_pool(pool.clone(), "lake")
+            .await
+            .unwrap();
+        let writer = writer_for(&pool, cat, &data).await;
+        let catalog = DuckLakeCatalog::with_writer(Arc::new(provider), writer).unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_catalog("lake", Arc::new(catalog));
+        ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    };
+    // Four files. The second delete from the last writes a delete file that dates both, so no
+    // row of the catalog begins at the snapshot that made it.
+    appended(vec![1]).await;
+    let first = newest(&pool).await;
+    for ids in [vec![2], vec![3], (10..30).collect()] {
+        appended(ids).await;
+    }
+    ran("DELETE FROM lake.public.t WHERE id = 10").await;
+    let once = newest(&pool).await;
+    assert_eq!(head(&pool, once).await, once);
+    ran("DELETE FROM lake.public.t WHERE id = 11").await;
+    let twice = newest(&pool).await;
+    assert_eq!(head(&pool, twice).await, twice);
+    // The last change only adds rows, so nothing but the file a merge ends begins at it.
+    appended(vec![4]).await;
+    let last = newest(&pool).await;
+    let before: Vec<i64> = {
+        let mut heads = Vec::new();
+        for at in first..=last {
+            heads.push(head(&pool, at).await);
+        }
+        heads
+    };
+    assert_eq!(before.last(), Some(&last));
+
+    let merged = with_writable_table(&pool, cat, "lake", &data, async |table, state| {
+        table
+            .merge_adjacent_files(&state, MergeOptions::default())
+            .await
+    })
+    .await;
+    assert_eq!((merged.files_processed, merged.files_created), (4, 1));
+    assert_eq!(
+        head(&pool, newest(&pool).await).await,
+        last,
+        "after a merge"
+    );
+    let rewritten = with_writable_table(&pool, cat, "lake", &data, async |table, state| {
+        let options = RewriteOptions {
+            delete_threshold: 0.05,
+            ..RewriteOptions::default()
+        };
+        table.rewrite_data_files(&state, options).await
+    })
+    .await;
+    assert_eq!(rewritten.files_processed, 1);
+    assert_eq!(
+        head(&pool, newest(&pool).await).await,
+        last,
+        "after a rewrite"
+    );
+    for (at, was) in (first..=last).zip(before) {
+        assert_eq!(head(&pool, at).await, was, "as it was at {at}");
+    }
+
+    appended(vec![5]).await;
+    let next = newest(&pool).await;
+    assert_eq!(head(&pool, next).await, next);
 }

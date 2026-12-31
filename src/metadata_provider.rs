@@ -292,6 +292,8 @@ current_delete AS (
     CROSS JOIN params p
     WHERE df.table_id = p.table_identifier
       AND df.begin_snapshot <= p.finish_snapshot
+      AND (df.end_snapshot IS NULL OR df.end_snapshot > p.start_snapshot
+           OR df.begin_snapshot >= p.start_snapshot)
 ),
 
 all_deletes AS (
@@ -4033,9 +4035,9 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
         end_snapshot: i64,
     ) -> Result<Vec<DataFileChange>>;
 
-    /// The deletions a change feed over `start_snapshot..=end_snapshot` reads,
-    /// selected as official DuckLake selects them: every delete file with
-    /// `begin_snapshot <= end_snapshot` (with the latest delete file of its data
+    /// The deletions a change feed over `start_snapshot..=end_snapshot` reads:
+    /// every delete file that begins in the window, or before it and was still in
+    /// use after `start_snapshot` (with the latest delete file of its data
     /// file that begins before it), and every data file retired in the window
     /// (with the latest delete file of the data file that begins at or before
     /// its retirement, so a delete file the retiring snapshot wrote is
@@ -4044,6 +4046,9 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// A delete file recording each row's deleting snapshot can begin before
     /// the window and still hold deletions in it; the feed windows those per
     /// row, and a delete file without them adds nothing before it begins.
+    /// One replaced by `start_snapshot` holds only deletions made before it, so
+    /// it is left out, where official DuckLake reads it too; but not one that
+    /// begins there, which may end in the snapshot that wrote it.
     fn get_delete_files_added_between_snapshots(
         &self,
         table_id: i64,

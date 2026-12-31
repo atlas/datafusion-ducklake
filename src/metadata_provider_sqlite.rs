@@ -3720,15 +3720,19 @@ impl MetadataProvider for SqliteMetadataProvider {
         block_on(async {
             // SQLite doesn't support LATERAL JOIN, so we use correlated subqueries instead
             // This query has two parts:
-            // 1. Partial deletes: delete files that begin by the window's end
+            // 1. Partial deletes: delete files that begin by the window's end and
+            //    are in use in it
             // 2. Full file deletes: data files that were completely removed in the snapshot range
             //
-            // Part 1 takes every delete file that begins by the window's end, as
-            // official does: a delete file that records each row's deleting
+            // Part 1 takes every delete file in use in the window that begins by
+            // its end: a delete file that records each row's deleting
             // snapshot (a flush's, dated at the earliest of them) can hold
             // in-window deletions though it begins before the window. The feed
             // windows its rows per row; a delete file without that column adds
             // nothing before its own begin_snapshot.
+            // One replaced before the window holds nothing deleted in it, so a
+            // window of a table deleted from in many commits reads only its own;
+            // but one that begins in the window does, though it may end at once.
             let rows = sqlx::query(
                 r#"
 -- Part 1: Incremental deletes (delete file added)
@@ -3774,6 +3778,8 @@ FROM ducklake_delete_file cd
 JOIN ducklake_data_file data ON data.data_file_id = cd.data_file_id
 WHERE cd.table_id = ?
   AND cd.begin_snapshot <= ?
+  AND (cd.end_snapshot IS NULL OR cd.end_snapshot > ?
+       OR cd.begin_snapshot >= ?)
   AND data.table_id = ?
 
 UNION ALL
@@ -3824,13 +3830,15 @@ WHERE data.table_id = ?
 "#,
             )
             // Part 1 bindings: 4x table_id for prev subqueries, table_id for cd,
-            // end, table_id for data
+            // end, start twice, table_id for data
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(end_snapshot)
+            .bind(start_snapshot)
+            .bind(start_snapshot)
             .bind(table_id)
             // Part 2 bindings: 4x table_id for prev subqueries, table_id for data, start, end
             .bind(table_id)

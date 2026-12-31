@@ -5168,12 +5168,15 @@ impl MetadataProvider for PostgresMetadataProvider {
         block_on(async {
             // PostgreSQL equivalent of DuckDB's SQL_GET_DELETE_FILES_ADDED_BETWEEN_SNAPSHOTS
             // Uses LATERAL joins instead of MAX_BY/COLUMNS
-            // `current_delete` takes every delete file that begins by the
-            // window's end, as official does: one that records each row's
+            // `current_delete` takes every delete file in use in the window that
+            // begins by its end: one that records each row's
             // deleting snapshot (a flush's, dated at the earliest of them) can
             // hold in-window deletions though it begins before the window. The
             // feed windows its rows per row; a delete file without that column
             // adds nothing before its own begin_snapshot.
+            // One replaced before the window holds nothing deleted in it, so a
+            // window of a table deleted from in many commits reads only its own;
+            // but one that begins in the window does, though it may end at once.
             let rows = sqlx::query(
                 r#"
 WITH current_delete AS (
@@ -5188,6 +5191,8 @@ WITH current_delete AS (
     FROM ducklake_delete_file ddf
     WHERE ddf.table_id = $1
       AND ddf.begin_snapshot <= $3
+      AND (ddf.end_snapshot IS NULL OR ddf.end_snapshot > $2
+           OR ddf.begin_snapshot >= $2)
 ),
 
 data_files AS (

@@ -2104,6 +2104,33 @@ const UPSTREAM_FLUSHED_DELETIONS_HISTORY: [&str; 9] = [
     "DELETE FROM c.test WHERE i = 7",
 ];
 
+/// A flushed delete file, which holds deletions of several snapshots and begins at the
+/// earliest of them, that a rewrite of its data file ends; then the same of the rewritten file.
+const ENDED_FLUSHED_DELETIONS_HISTORY: [&str; 11] = [
+    "CREATE TABLE c.t(id INTEGER, v VARCHAR);",
+    "INSERT INTO c.t SELECT i, 'row' || i::VARCHAR FROM range(10) t(i);",
+    "DELETE FROM c.t WHERE id = 1;",
+    "DELETE FROM c.t WHERE id = 2;",
+    "CALL ducklake_flush_inlined_data('c');",
+    "CALL ducklake_rewrite_data_files('c', 't', delete_threshold => 0.0);",
+    "DELETE FROM c.t WHERE id = 3;",
+    "DELETE FROM c.t WHERE id = 4;",
+    "CALL ducklake_flush_inlined_data('c');",
+    "CALL ducklake_rewrite_data_files('c', 't', delete_threshold => 0.0);",
+    "DELETE FROM c.t WHERE id = 5;",
+];
+
+/// Rows deleted, and then every other row of their data file, in one transaction.
+const DELETED_AND_RETIRED_HISTORY: [&str; 7] = [
+    "CREATE TABLE c.t(id INTEGER, v VARCHAR);",
+    "INSERT INTO c.t VALUES (1, 'a');",
+    "CALL ducklake_flush_inlined_data('c');",
+    "CALL c.set_option('data_inlining_row_limit', 0, table_name => 't');",
+    "INSERT INTO c.t SELECT i, 'row' || i::VARCHAR FROM range(10, 20) t(i);",
+    "BEGIN; DELETE FROM c.t WHERE id < 13; DELETE FROM c.t WHERE id >= 13; COMMIT;",
+    "INSERT INTO c.t VALUES (30, 'z');",
+];
+
 /// Write `statements` with inlining on to a DuckDB and to a SQLite catalog,
 /// check official flushed inlined rows, and diff all three feeds of `table`
 /// over every window, and the row-lineage scan at every snapshot.
@@ -2145,6 +2172,92 @@ async fn assert_flushed_cdc_conformance(table: &str, statements: &[&str]) -> Dat
 #[tokio::test(flavor = "multi_thread")]
 async fn diff_deletions_after_inlined_flush() -> DataFusionResult<()> {
     assert_flushed_cdc_conformance("t", &FLUSHED_DELETIONS_HISTORY).await
+}
+
+/// Leaving out the delete files replaced before a window loses no deletion of it: not one of a
+/// file that holds deletions of several snapshots and has ended since, nor one made in the
+/// transaction that retires the data file.
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_deletions_of_ended_delete_files_every_window() -> DataFusionResult<()> {
+    let tmp = TempDir::new().map_err(box_err)?;
+    let path = tmp.path().join("ended.ducklake");
+    write_inlined_catalog(&path, &ENDED_FLUSHED_DELETIONS_HISTORY)?;
+    let conn = duckdb::Connection::open(&path).map_err(box_err)?;
+    let ended: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM ducklake_delete_file WHERE end_snapshot > begin_snapshot + 2",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(box_err)?;
+    assert_eq!(
+        ended, 2,
+        "the history must end delete files that hold several snapshots"
+    );
+    drop(conn);
+    assert_flushed_cdc_conformance("t", &ENDED_FLUSHED_DELETIONS_HISTORY).await?;
+    assert_flushed_cdc_conformance("t", &DELETED_AND_RETIRED_HISTORY).await
+}
+
+/// A window lists the delete files in use in it: not one replaced by its start, and one that
+/// begins and ends in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_lists_the_delete_files_in_use_in_it() -> DataFusionResult<()> {
+    let tmp = TempDir::new().map_err(box_err)?;
+    let mut catalogs = vec![(tmp.path().join("listed.ducklake"), "")];
+    if cfg!(feature = "metadata-sqlite") {
+        catalogs.push((tmp.path().join("listed.sqlite"), "sqlite:"));
+    }
+    for (file, kind) in catalogs {
+        let catalog = format!("{kind}{}", file.display());
+        write_inlined_catalog(
+            Path::new(&catalog),
+            &[
+                "CREATE TABLE c.t(id INTEGER);",
+                "CALL c.set_option('data_inlining_row_limit', 0);",
+                "INSERT INTO c.t SELECT i FROM range(10) t(i);",
+            ],
+        )?;
+        // The delete files a writer that hands over a new one for each save leaves, as the
+        // catalog lists them.
+        let conn = duckdb::Connection::open_in_memory().map_err(box_err)?;
+        let attach = match kind {
+            "" => "",
+            _ => " (TYPE sqlite)",
+        };
+        conn.execute_batch(&format!(
+            "ATTACH '{}' AS m{attach};
+             INSERT INTO m.ducklake_delete_file
+                 (delete_file_id, table_id, begin_snapshot, end_snapshot, data_file_id, path,
+                  path_is_relative, format, delete_count, file_size_bytes, footer_size)
+             SELECT 100 + begins, table_id, begins, ends, data_file_id, begins::VARCHAR, true,
+                    'parquet', 1, 1, 1
+             FROM m.ducklake_data_file,
+                 (VALUES (10, 12), (12, 12), (13, NULL)) AS saved (begins, ends);
+             DETACH m",
+            file.display()
+        ))
+        .map_err(box_err)?;
+        let provider = crate_provider(&catalog).await?;
+        let table = provider
+            .list_all_tables(provider.get_current_snapshot()?)?
+            .remove(0)
+            .table
+            .table_id;
+        for ((from, to), listed) in [
+            ((10, 13), vec![10, 12, 13]),
+            ((11, 11), vec![10]),
+            ((12, 12), vec![12]),
+            ((13, 13), vec![13]),
+            ((14, 14), vec![13]),
+        ] {
+            let files = provider.get_delete_files_added_between_snapshots(table, from, to)?;
+            let mut begins: Vec<i64> = files.iter().map(|file| file.snapshot_id).collect();
+            begins.sort_unstable();
+            assert_eq!(begins, listed, "{catalog}: {from} to {to}");
+        }
+    }
+    Ok(())
 }
 
 /// [`diff_deletions_after_inlined_flush`] over the history of upstream's

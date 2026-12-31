@@ -2896,7 +2896,8 @@ impl MetadataProvider for MySqlMetadataProvider {
             // feed windows its rows per row; a delete file without that column
             // adds nothing before its own begin_snapshot.
             // One replaced before the window holds nothing deleted in it, so a
-            // window of a table deleted from in many commits reads only its own.
+            // window of a table deleted from in many commits reads only its own;
+            // but one that begins in the window does, though it may end at once.
             let rows = sqlx::query(
                 r#"
 WITH current_delete AS (

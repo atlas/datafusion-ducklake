@@ -10326,17 +10326,18 @@ async fn a_window_lists_the_delete_files_in_use_in_it() {
                 1, 1, 1
          FROM (SELECT MIN(data_file_id) AS data_file_id FROM ducklake_data_file
                WHERE table_id = $1) AS file,
-             (VALUES (100, 101), (101, 102), (102, 102), (103, NULL)) AS saved (begins, ends)",
+             (VALUES (100, 102), (102, 102), (103, NULL)) AS saved (begins, ends)",
     )
     .bind(table.table_id)
     .execute(&pool)
     .await
     .unwrap();
     for ((from, to), listed) in [
-        ((100, 103), vec![100, 101, 102, 103]),
-        ((101, 103), vec![101, 102, 103]),
+        ((100, 103), vec![100, 102, 103]),
+        ((101, 101), vec![100]),
         ((102, 102), vec![102]),
         ((103, 103), vec![103]),
+        ((104, 104), vec![103]),
     ] {
         let files = provider
             .get_delete_files_added_between_snapshots(table.table_id, from, to)

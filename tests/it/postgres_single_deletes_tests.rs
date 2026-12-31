@@ -1020,16 +1020,33 @@ async fn a_window_of_changes_reads_only_the_delete_files_in_use_in_it() {
         let expected: Vec<i64> = (4 - listed as i64..=3).collect();
         assert_eq!(deleted, expected, "from {from} to {last}");
     }
-    // One that ends as it begins, its data file retired by the snapshot that wrote it.
-    sqlx::query("UPDATE lake.ducklake_delete_file SET end_snapshot = $1 WHERE begin_snapshot = $1")
-        .bind(last)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let files = provider(&pool)
-        .get_delete_files_added_between_snapshots(id, last, last)
-        .unwrap();
-    assert_eq!(files.len(), 1);
+    // One that ends inside a window it began before, one that ends as it begins, and one in use.
+    sqlx::query(
+        "UPDATE lake.ducklake_delete_file SET begin_snapshot = begins, end_snapshot = ends
+         FROM (SELECT delete_file_id AS id, begins, ends
+               FROM (SELECT delete_file_id, row_number() OVER (ORDER BY delete_file_id) AS nth
+                     FROM lake.ducklake_delete_file) AS file
+               JOIN (VALUES (1, 10, 12), (2, 12, 12), (3, 13, NULL)) AS saved (n, begins, ends)
+                   ON n = nth) AS numbered
+         WHERE delete_file_id = numbered.id",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for ((from, to), listed) in [
+        ((10, 13), vec![10, 12, 13]),
+        ((11, 11), vec![10]),
+        ((12, 12), vec![12]),
+        ((13, 13), vec![13]),
+        ((14, 14), vec![13]),
+    ] {
+        let files = provider(&pool)
+            .get_delete_files_added_between_snapshots(id, from, to)
+            .unwrap();
+        let mut begins: Vec<i64> = files.iter().map(|file| file.snapshot_id).collect();
+        begins.sort_unstable();
+        assert_eq!(begins, listed, "{from} to {to}");
+    }
 }
 
 /// Deleting and updating rows writes delete files, which are changes of the table,

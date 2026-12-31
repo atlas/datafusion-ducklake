@@ -2104,21 +2104,20 @@ const UPSTREAM_FLUSHED_DELETIONS_HISTORY: [&str; 9] = [
     "DELETE FROM c.test WHERE i = 7",
 ];
 
-/// A flushed delete file, dated at the earliest of its deletions, that later deletions replace
-/// with delete files of their own, and one that a flush replaces.
-const REPLACED_FLUSHED_DELETIONS_HISTORY: [&str; 12] = [
+/// A flushed delete file, which holds deletions of several snapshots and begins at the
+/// earliest of them, that a rewrite of its data file ends; then the same of the rewritten file.
+const ENDED_FLUSHED_DELETIONS_HISTORY: [&str; 11] = [
     "CREATE TABLE c.t(id INTEGER, v VARCHAR);",
     "INSERT INTO c.t SELECT i, 'row' || i::VARCHAR FROM range(10) t(i);",
     "DELETE FROM c.t WHERE id = 1;",
     "DELETE FROM c.t WHERE id = 2;",
     "CALL ducklake_flush_inlined_data('c');",
-    "CALL c.set_option('data_inlining_row_limit', 0, table_name => 't');",
+    "CALL ducklake_rewrite_data_files('c', 't', delete_threshold => 0.0);",
     "DELETE FROM c.t WHERE id = 3;",
     "DELETE FROM c.t WHERE id = 4;",
-    "CALL c.set_option('data_inlining_row_limit', 10, table_name => 't');",
-    "DELETE FROM c.t WHERE id = 5;",
-    "DELETE FROM c.t WHERE id = 6;",
     "CALL ducklake_flush_inlined_data('c');",
+    "CALL ducklake_rewrite_data_files('c', 't', delete_threshold => 0.0);",
+    "DELETE FROM c.t WHERE id = 5;",
 ];
 
 /// Rows deleted, and then every other row of their data file, in one transaction.
@@ -2175,12 +2174,28 @@ async fn diff_deletions_after_inlined_flush() -> DataFusionResult<()> {
     assert_flushed_cdc_conformance("t", &FLUSHED_DELETIONS_HISTORY).await
 }
 
-/// A dated delete file is read in the windows it was in use in, and not in those after it was
-/// replaced, and no window loses a deletion by that, nor one of a data file whose delete file
-/// ends as it begins.
+/// Leaving out the delete files replaced before a window loses no deletion of it: not one of a
+/// file that holds deletions of several snapshots and has ended since, nor one made in the
+/// transaction that retires the data file.
 #[tokio::test(flavor = "multi_thread")]
-async fn diff_deletions_of_replaced_delete_files_every_window() -> DataFusionResult<()> {
-    assert_flushed_cdc_conformance("t", &REPLACED_FLUSHED_DELETIONS_HISTORY).await?;
+async fn diff_deletions_of_ended_delete_files_every_window() -> DataFusionResult<()> {
+    let tmp = TempDir::new().map_err(box_err)?;
+    let path = tmp.path().join("ended.ducklake");
+    write_inlined_catalog(&path, &ENDED_FLUSHED_DELETIONS_HISTORY)?;
+    let conn = duckdb::Connection::open(&path).map_err(box_err)?;
+    let ended: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM ducklake_delete_file WHERE end_snapshot > begin_snapshot + 2",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(box_err)?;
+    assert_eq!(
+        ended, 2,
+        "the history must end delete files that hold several snapshots"
+    );
+    drop(conn);
+    assert_flushed_cdc_conformance("t", &ENDED_FLUSHED_DELETIONS_HISTORY).await?;
     assert_flushed_cdc_conformance("t", &DELETED_AND_RETIRED_HISTORY).await
 }
 
@@ -2218,7 +2233,7 @@ async fn a_window_lists_the_delete_files_in_use_in_it() -> DataFusionResult<()> 
              SELECT 100 + begins, table_id, begins, ends, data_file_id, begins::VARCHAR, true,
                     'parquet', 1, 1, 1
              FROM m.ducklake_data_file,
-                 (VALUES (10, 11), (11, 12), (12, 12), (13, NULL)) AS saved (begins, ends);
+                 (VALUES (10, 12), (12, 12), (13, NULL)) AS saved (begins, ends);
              DETACH m",
             file.display()
         ))
@@ -2230,11 +2245,11 @@ async fn a_window_lists_the_delete_files_in_use_in_it() -> DataFusionResult<()> 
             .table
             .table_id;
         for ((from, to), listed) in [
-            ((10, 13), vec![10, 11, 12, 13]),
-            ((11, 13), vec![11, 12, 13]),
-            ((11, 11), vec![11]),
+            ((10, 13), vec![10, 12, 13]),
+            ((11, 11), vec![10]),
             ((12, 12), vec![12]),
             ((13, 13), vec![13]),
+            ((14, 14), vec![13]),
         ] {
             let files = provider.get_delete_files_added_between_snapshots(table, from, to)?;
             let mut begins: Vec<i64> = files.iter().map(|file| file.snapshot_id).collect();

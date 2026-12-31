@@ -4047,7 +4047,8 @@ pub trait MetadataProvider: Send + Sync + std::fmt::Debug {
     /// the window and still hold deletions in it; the feed windows those per
     /// row, and a delete file without them adds nothing before it begins.
     /// One replaced by `start_snapshot` holds only deletions made before it, so
-    /// it is left out, where official DuckLake reads it too.
+    /// it is left out, where official DuckLake reads it too; but not one that
+    /// begins there, which may end in the snapshot that wrote it.
     fn get_delete_files_added_between_snapshots(
         &self,
         table_id: i64,

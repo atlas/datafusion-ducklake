@@ -2911,7 +2911,8 @@ WITH current_delete AS (
     FROM ducklake_delete_file ddf
     WHERE ddf.table_id = ?
       AND ddf.begin_snapshot <= ?
-      AND (ddf.end_snapshot IS NULL OR ddf.end_snapshot > ?)
+      AND (ddf.end_snapshot IS NULL OR ddf.end_snapshot > ?
+           OR ddf.begin_snapshot >= ?)
 ),
 
 data_files AS (
@@ -2995,10 +2996,11 @@ WHERE data.table_id = ?
   AND data.end_snapshot <= ?
 "#,
             )
-            // Part 1 bindings: table_id (current_delete), end, start, table_id
+            // Part 1 bindings: table_id (current_delete), end, start twice, table_id
             // (data_files), table_id (prev lateral)
             .bind(table_id)
             .bind(end_snapshot)
+            .bind(start_snapshot)
             .bind(start_snapshot)
             .bind(table_id)
             .bind(table_id)

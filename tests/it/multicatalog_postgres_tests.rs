@@ -10305,6 +10305,48 @@ async fn every_catalog_read_runs_on_the_read_session() {
     assert_eq!(bound.get_current_snapshot().unwrap(), head);
 }
 
+/// A window of a table's changes lists the delete files in use in it: not one replaced by its
+/// start, and one that begins and ends in it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "skip-tests-with-docker", target_os = "macos"), ignore)]
+async fn a_window_lists_the_delete_files_in_use_in_it() {
+    let (pool, _c) = spin_up_postgres().await.unwrap();
+    let (catalog_id, small, _data) = session_fixture(&pool, 1).await;
+    let provider = MulticatalogProvider::with_pool_and_id(small, catalog_id)
+        .await
+        .unwrap();
+    let head = provider.get_current_snapshot().unwrap();
+    let table = provider.list_all_tables(head).unwrap().remove(0).table;
+    // As a writer leaves them that hands over a new one for each save.
+    sqlx::query(
+        "INSERT INTO ducklake_delete_file
+             (table_id, begin_snapshot, end_snapshot, data_file_id, path,
+              path_is_relative, delete_count, file_size_bytes, footer_size)
+         SELECT $1, begins, ends, data_file_id, begins::TEXT, true,
+                1, 1, 1
+         FROM (SELECT MIN(data_file_id) AS data_file_id FROM ducklake_data_file
+               WHERE table_id = $1) AS file,
+             (VALUES (100, 101), (101, 102), (102, 102), (103, NULL)) AS saved (begins, ends)",
+    )
+    .bind(table.table_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for ((from, to), listed) in [
+        ((100, 103), vec![100, 101, 102, 103]),
+        ((101, 103), vec![101, 102, 103]),
+        ((102, 102), vec![102]),
+        ((103, 103), vec![103]),
+    ] {
+        let files = provider
+            .get_delete_files_added_between_snapshots(table.table_id, from, to)
+            .unwrap();
+        let mut begins: Vec<i64> = files.iter().map(|file| file.snapshot_id).collect();
+        begins.sort_unstable();
+        assert_eq!(begins, listed, "{from} to {to}");
+    }
+}
+
 /// A whole query over a catalog built on a bound provider, from finding the
 /// table to reading its files, reads the catalog on the session alone.
 #[tokio::test(flavor = "multi_thread")]

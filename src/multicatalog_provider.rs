@@ -3325,7 +3325,8 @@ WITH current_delete AS (
     FROM ducklake_delete_file ddf
     WHERE ddf.table_id = $1
       AND ddf.begin_snapshot <= $3
-      AND (ddf.end_snapshot IS NULL OR ddf.end_snapshot > $2)
+      AND (ddf.end_snapshot IS NULL OR ddf.end_snapshot > $2
+           OR ddf.begin_snapshot >= $2)
 ),
 data_files AS (
     SELECT df.*

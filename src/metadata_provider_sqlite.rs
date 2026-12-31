@@ -3777,7 +3777,8 @@ FROM ducklake_delete_file cd
 JOIN ducklake_data_file data ON data.data_file_id = cd.data_file_id
 WHERE cd.table_id = ?
   AND cd.begin_snapshot <= ?
-  AND (cd.end_snapshot IS NULL OR cd.end_snapshot > ?)
+  AND (cd.end_snapshot IS NULL OR cd.end_snapshot > ?
+       OR cd.begin_snapshot >= ?)
   AND data.table_id = ?
 
 UNION ALL
@@ -3828,13 +3829,14 @@ WHERE data.table_id = ?
 "#,
             )
             // Part 1 bindings: 4x table_id for prev subqueries, table_id for cd,
-            // end, start, table_id for data
+            // end, start twice, table_id for data
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(table_id)
             .bind(end_snapshot)
+            .bind(start_snapshot)
             .bind(start_snapshot)
             .bind(table_id)
             // Part 2 bindings: 4x table_id for prev subqueries, table_id for data, start, end

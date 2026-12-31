@@ -1020,6 +1020,16 @@ async fn a_window_of_changes_reads_only_the_delete_files_in_use_in_it() {
         let expected: Vec<i64> = (4 - listed as i64..=3).collect();
         assert_eq!(deleted, expected, "from {from} to {last}");
     }
+    // One that ends as it begins, its data file retired by the snapshot that wrote it.
+    sqlx::query("UPDATE lake.ducklake_delete_file SET end_snapshot = $1 WHERE begin_snapshot = $1")
+        .bind(last)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let files = provider(&pool)
+        .get_delete_files_added_between_snapshots(id, last, last)
+        .unwrap();
+    assert_eq!(files.len(), 1);
 }
 
 /// Deleting and updating rows writes delete files, which are changes of the table,

@@ -190,11 +190,11 @@ pub(crate) fn change_type_literal(change_type: &str) -> Arc<dyn PhysicalExpr> {
     ))))
 }
 
-/// The delete records a change feed over a window reads, selected as official
-/// DuckLake's `GetTableDeletions` selects them.
+/// The delete records a change feed over a window reads
+/// ([`MetadataProvider::get_delete_files_added_between_snapshots`](crate::MetadataProvider::get_delete_files_added_between_snapshots)).
 #[derive(Debug, Default)]
 pub(crate) struct WindowDeletions {
-    /// Every delete file with `begin_snapshot <= end`, and every data file
+    /// The delete files that can hold a deletion of the window, and every data file
     /// retired in the window but by a rewrite, which ends data files without
     /// deleting their rows.
     pub(crate) delete_files: Vec<DeleteFileChange>,
